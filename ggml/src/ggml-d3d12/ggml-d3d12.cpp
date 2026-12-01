@@ -1627,6 +1627,15 @@ static bool ggml_d3d12_use_tiled_tail(const d3d12_device_ctx & dev, ggml_tensor 
            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && dst->type == GGML_TYPE_F32;
 }
 
+// src1 precision request (ggml_prec_set_src, upstream 494d0f47b): may src1 be quantized to 8 bits (the DP4a path)?
+static bool ggml_d3d12_src1_prec_allows_q8(const ggml_tensor * dst) {
+    if (dst->op == GGML_OP_ADD) {   // fused MUL_MAT + ADD: the request sits on the MUL_MAT
+        dst = dst->src[0]->op == GGML_OP_MUL_MAT ? dst->src[0] : dst->src[1];
+    }
+    const ggml_prec prec = ggml_prec_get_src(dst, 1);
+    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
+}
+
 // dst = src0 * src1 with a TILE_M x TILE_N tile of dst per workgroup; see mul_mat_tiled.hlsl
 static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1,
                                      ggml_tensor * dst) {
@@ -1658,7 +1667,7 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
     // exp622: with the DP4a kernel the K-quants Q4_K / Q6_K take the big tile too (it has loaders for them; the fp32 big tile has not)
     bool dp4a_ok = false;
 #ifdef GGML_D3D12_BT_DP4A
-    dp4a_ok = dev.vendor_id != 0x1ED5 && dev.caps.shader_model >= D3D_SHADER_MODEL_6_4;
+    dp4a_ok = dev.vendor_id != 0x1ED5 && dev.caps.shader_model >= D3D_SHADER_MODEL_6_4 && ggml_d3d12_src1_prec_allows_q8(dst);
 #endif
     // exp832: without DP4a (Moore Threads) Q4_K / Q6_K take the fp32 big tile (GGML_D3D12_BT_KQ 0 / 1 forces it)
     static const char * kq_env = getenv("GGML_D3D12_BT_KQ");
@@ -2169,7 +2178,8 @@ static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cg
         int consumed = 1;
         if (!dev.no_fuse && ggml_can_fuse(cgraph, j, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
             ggml_tensor * addend = ggml_d3d12_fusable_addend(node, cgraph->nodes[j + 1]);
-            bool ok = addend != nullptr;
+            // b += mul_mat(a, b): the fused kernel would overwrite src1 while other workgroups still read it
+            bool ok = addend != nullptr && addend != node->src[1] && cgraph->nodes[j + 1]->data != node->src[1]->data;
             for (const auto & m : mats) {
                 ok = ok && addend != m.dst && addend != m.src0;
             }
@@ -3665,6 +3675,7 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
     ggml_tensor * v     = dst->src[2];
     ggml_tensor * mask  = dst->src[3];
     ggml_tensor * sinks = dst->src[4];
+    ggml_tensor * rows  = dst->src[5];   // ggml_flash_attn_ext_rows: K/V row list per q slice
 
     float       scale         = ggml_get_op_params_f32(dst, 0);
     const float max_bias      = ggml_get_op_params_f32(dst, 1);
@@ -3686,12 +3697,16 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
     if (logit_softcap != 0.0f) {
         defines.push_back("SOFTCAP");
     }
+    if (rows) {
+        defines.push_back("KV_ROWS");
+    }
     const d3d12_binding bq = ggml_d3d12_bind_tensor(q);
     const d3d12_binding bk = ggml_d3d12_bind_tensor(k);
     const d3d12_binding bv = ggml_d3d12_bind_tensor(v);
     const d3d12_binding bm = mask ? ggml_d3d12_bind_tensor(mask) : bq;
     const d3d12_binding bs = sinks ? ggml_d3d12_bind_tensor(sinks) : bq;
     const d3d12_binding bd = ggml_d3d12_bind_tensor(dst);
+    const d3d12_binding br = rows ? ggml_d3d12_bind_tensor(rows) : bq;
     const size_t        tk = ggml_type_size(k->type);
     const size_t        tv = ggml_type_size(v->type);
 
@@ -3737,7 +3752,7 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
         static const char * qr_env = getenv("GGML_D3D12_FA_QR");
         const bool          qr_on  = qr_env ? atoi(qr_env) != 0 : (dev.vendor_id == 0x8086 || GGML_D3D12_FA_QR_DEFAULT != 0);
         const uint32_t      qr_want = 8u / std::max<uint32_t>(gq, 1u);
-        const uint64_t      nb_e    = CEIL_DIV((uint32_t) k->ne[1], (uint32_t) D3D12_WG_SIZE);
+        const uint64_t      nb_e    = CEIL_DIV((uint32_t) (rows ? rows->ne[0] : k->ne[1]), (uint32_t) D3D12_WG_SIZE);
         const uint64_t      rb_e    = nb_e * (uint64_t) (v->ne[0] + 1) * sizeof(float);
         if (qr_on && decode && gq <= 8 && 8u % std::max<uint32_t>(gq, 1u) == 0 && q->ne[1] > 1 && max_bias == 0.0f && (!mask || mask->ne[2] == 1) &&
             k->ne[2] == v->ne[2] && q->ne[3] == k->ne[3] && q->ne[3] == v->ne[3] && k->ne[0] <= 256 && (uint32_t) q->ne[1] % qr_want == 0 &&
@@ -3767,6 +3782,8 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
     const float    m0          = powf(2.0f, -(max_bias) / n_head_log2);
     const float    m1          = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
+    const uint32_t n_kv_cols = (uint32_t) (rows ? rows->ne[0] : k->ne[1]);   // KV_ROWS: mask columns
+
     std::vector<uint32_t> params = {
         bq.elem_offset, bk.elem_offset, bv.elem_offset, mask ? bm.elem_offset : 0u, sinks ? bs.elem_offset : 0u, bd.elem_offset,
         (uint32_t) (q->nb[1] / 4), (uint32_t) (q->nb[2] / 4), (uint32_t) (q->nb[3] / 4),
@@ -3774,16 +3791,17 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
         (uint32_t) (v->nb[1] / tv), (uint32_t) (v->nb[2] / tv), (uint32_t) (v->nb[3] / tv),
         mask ? (uint32_t) (mask->nb[1] / 2) : 0u, mask ? (uint32_t) (mask->nb[2] / 2) : 0u, mask ? (uint32_t) (mask->nb[3] / 2) : 0u,
         mask ? (uint32_t) mask->ne[2] : 1u, mask ? (uint32_t) mask->ne[3] : 1u,
-        (uint32_t) q->ne[1], n_head, (uint32_t) k->ne[1],
+        (uint32_t) q->ne[1], n_head, n_kv_cols,
         (uint32_t) (q->ne[2] / k->ne[2]), (uint32_t) (q->ne[3] / k->ne[3]),
         (uint32_t) (q->ne[2] / v->ne[2]), (uint32_t) (q->ne[3] / v->ne[3]),
         ggml_d3d12_u32_from_f32(scale), ggml_d3d12_u32_from_f32(max_bias), ggml_d3d12_u32_from_f32(logit_softcap),
         ggml_d3d12_u32_from_f32(n_head_log2), ggml_d3d12_u32_from_f32(m0), ggml_d3d12_u32_from_f32(m1),
+        rows ? br.elem_offset : 0u, rows ? (uint32_t) (rows->nb[1] / sizeof(int32_t)) : 0u,
         blk, 0, 0, 0,   // blk_size, n_blocks, row0, n_rows
     };
     const size_t row0_idx = params.size() - 2;
 
-    const uint32_t n_kv     = (uint32_t) k->ne[1];
+    const uint32_t n_kv     = n_kv_cols;
     const uint32_t n_blocks = CEIL_DIV(n_kv, blk);
     params[row0_idx - 1]    = n_blocks;
 
@@ -3845,7 +3863,10 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
             }
             ggml_d3d12_begin(dev, true);
         }
-        const std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { bq.va, bk.va, bv.va, bm.va, bs.va, bd.va, tmp_va };
+        std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { bq.va, bk.va, bv.va, bm.va, bs.va, bd.va, tmp_va };
+        if (rows) {
+            uavs.push_back(br.va);
+        }
         ggml_d3d12_dispatch(dev, pipeline, params, uavs,
                             decode ? (uint32_t) (n / (gq * qr)) * n_blocks : CEIL_DIV((uint32_t) n * n_blocks, (uint32_t) D3D12_FLASH_ATTN_WG));
         ggml_d3d12_dispatch(dev, combine, params, uavs, CEIL_DIV((uint32_t) n, (uint32_t) D3D12_FLASH_ATTN_WG));
@@ -5135,6 +5156,14 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
         case GGML_OP_MUL_MAT:
             {
+                // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
+                // have one) are not implemented
+                if (op->src[2] != nullptr || op->src[3] != nullptr) {
+                    return false;
+                }
+                if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
+                    return false;   // src1 must not go through F16 / int8 (upstream 494d0f47b; same rule as ggml-vulkan)
+                }
                 // mat-vec kernel, any column count in chunks of 4; contiguous rows required
                 const bool quant = ggml_is_quantized(src0->type);
                 return ggml_d3d12_mul_mat_vec_type(src0->type) &&
@@ -5283,6 +5312,13 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    ggml_nelements(op) <= UINT32_MAX;
         case GGML_OP_MUL_MAT_ID:
             {
+                // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
+                if (op->src[3] != nullptr || op->src[4] != nullptr) {
+                    return false;
+                }
+                if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
+                    return false;   // src1 must not go through F16 / int8 (upstream 494d0f47b; same rule as ggml-vulkan)
+                }
                 const ggml_tensor * ids = op->src[2];
                 const bool quant = ggml_is_quantized(src0->type);
                 return ggml_d3d12_mul_mat_vec_type(src0->type) && src1->type == GGML_TYPE_F32 &&
@@ -5303,6 +5339,10 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_GATED_DELTA_NET:
             {
+                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
+                if (ggml_get_op_params_i32(op, 1) != 0) {
+                    return false;
+                }
                 // f32 everywhere, rows of S_v (a multiple of 4, <= 512) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
                 bool ok = op->type == GGML_TYPE_F32 && v->ne[0] % 4 == 0 && v->ne[0] <= 512 &&
@@ -5522,8 +5562,12 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    src1->type == op->type && ggml_nelements(op) <= UINT32_MAX;
         case GGML_OP_FLASH_ATTN_EXT:
             {
-                // K/V row lists (ggml_flash_attn_ext_rows) are not supported
-                if (op->src[5] != nullptr) {
+                // K/V row lists (ggml_flash_attn_ext_rows): contiguous I32 [n_cols, n_slices]
+                if (op->src[5] != nullptr && (op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5]))) {
+                    return false;
+                }
+                // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented
+                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
                     return false;
                 }
                 // f32/f16 KV, f16 mask, head sizes up to 576 and multiples of 4; contiguous rows and a contiguous dst
