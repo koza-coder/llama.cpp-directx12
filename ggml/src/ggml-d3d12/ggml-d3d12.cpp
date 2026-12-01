@@ -1627,6 +1627,15 @@ static bool ggml_d3d12_use_tiled_tail(const d3d12_device_ctx & dev, ggml_tensor 
            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && dst->type == GGML_TYPE_F32;
 }
 
+// src1 precision request (ggml_prec_set_src, upstream 494d0f47b): may src1 be quantized to 8 bits (the DP4a path)?
+static bool ggml_d3d12_src1_prec_allows_q8(const ggml_tensor * dst) {
+    if (dst->op == GGML_OP_ADD) {   // fused MUL_MAT + ADD: the request sits on the MUL_MAT
+        dst = dst->src[0]->op == GGML_OP_MUL_MAT ? dst->src[0] : dst->src[1];
+    }
+    const ggml_prec prec = ggml_prec_get_src(dst, 1);
+    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
+}
+
 // dst = src0 * src1 with a TILE_M x TILE_N tile of dst per workgroup; see mul_mat_tiled.hlsl
 static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1,
                                      ggml_tensor * dst) {
@@ -1658,7 +1667,7 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
     // exp622: with the DP4a kernel the K-quants Q4_K / Q6_K take the big tile too (it has loaders for them; the fp32 big tile has not)
     bool dp4a_ok = false;
 #ifdef GGML_D3D12_BT_DP4A
-    dp4a_ok = dev.vendor_id != 0x1ED5 && dev.caps.shader_model >= D3D_SHADER_MODEL_6_4;
+    dp4a_ok = dev.vendor_id != 0x1ED5 && dev.caps.shader_model >= D3D_SHADER_MODEL_6_4 && ggml_d3d12_src1_prec_allows_q8(dst);
 #endif
     // exp832: without DP4a (Moore Threads) Q4_K / Q6_K take the fp32 big tile (GGML_D3D12_BT_KQ 0 / 1 forces it)
     static const char * kq_env = getenv("GGML_D3D12_BT_KQ");
@@ -2169,7 +2178,8 @@ static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cg
         int consumed = 1;
         if (!dev.no_fuse && ggml_can_fuse(cgraph, j, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
             ggml_tensor * addend = ggml_d3d12_fusable_addend(node, cgraph->nodes[j + 1]);
-            bool ok = addend != nullptr;
+            // b += mul_mat(a, b): the fused kernel would overwrite src1 while other workgroups still read it
+            bool ok = addend != nullptr && addend != node->src[1] && cgraph->nodes[j + 1]->data != node->src[1]->data;
             for (const auto & m : mats) {
                 ok = ok && addend != m.dst && addend != m.src0;
             }
@@ -5140,6 +5150,9 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                 if (op->src[2] != nullptr || op->src[3] != nullptr) {
                     return false;
                 }
+                if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
+                    return false;   // src1 must not go through F16 / int8 (upstream 494d0f47b; same rule as ggml-vulkan)
+                }
                 // mat-vec kernel, any column count in chunks of 4; contiguous rows required
                 const bool quant = ggml_is_quantized(src0->type);
                 return ggml_d3d12_mul_mat_vec_type(src0->type) &&
@@ -5291,6 +5304,9 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                 // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
                 if (op->src[3] != nullptr || op->src[4] != nullptr) {
                     return false;
+                }
+                if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
+                    return false;   // src1 must not go through F16 / int8 (upstream 494d0f47b; same rule as ggml-vulkan)
                 }
                 const ggml_tensor * ids = op->src[2];
                 const bool quant = ggml_is_quantized(src0->type);
