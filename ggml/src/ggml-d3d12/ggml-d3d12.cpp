@@ -668,39 +668,36 @@ static const char * ggml_d3d12_profile(D3D_SHADER_MODEL sm) {
     }
 }
 
-// compiled DXIL is cached in d3d12-shader-cache next to ggml-d3d12.dll, named by a hash of the source and
-// the compiler arguments; GGML_D3D12_NO_SHADER_CACHE disables it. Unwritable folders just skip the cache.
-static std::wstring ggml_d3d12_shader_cache_file(const char * source, const std::vector<std::wstring> & args) {
-    static const bool disabled = getenv("GGML_D3D12_NO_SHADER_CACHE") != nullptr;
-    if (disabled) {
-        return L"";
+// compiled DXIL is cached in d3d12-shader-cache next to ggml-d3d12.dll; GGML_D3D12_NO_SHADER_CACHE disables it.
+// Unwritable folders just skip the cache.
+static uint64_t ggml_d3d12_fnv(uint64_t h, const void * data, size_t size) {
+    const unsigned char * b = (const unsigned char *) data;
+    for (size_t i = 0; i < size; i++) {
+        h = (h ^ b[i]) * 0x100000001b3ULL;
     }
-    uint64_t h = 0xcbf29ce484222325ULL;
-    auto hash_bytes = [&h](const void * data, size_t size) {
-        const unsigned char * b = (const unsigned char *) data;
-        for (size_t i = 0; i < size; i++) {
-            h = (h ^ b[i]) * 0x100000001b3ULL;
-        }
-    };
-    hash_bytes(source, strlen(source));
-    for (const auto & a : args) {
-        hash_bytes(a.c_str(), (a.size() + 1) * sizeof(wchar_t));
+    return h;
+}
+
+static std::wstring ggml_d3d12_hash_file(const std::wstring & dir, uint64_t h) {
+    std::wstring name = L"\\0000000000000000.dxil";
+    for (int i = 16; i > 0; i--, h >>= 4) {
+        name[i] = L"0123456789abcdef"[h & 0xf];
     }
+    return dir + name;
+}
+
+static std::wstring ggml_d3d12_shader_cache_dir() {
     HMODULE module = nullptr;
     wchar_t path[MAX_PATH];
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCWSTR) &ggml_d3d12_shader_cache_file, &module) ||
+                            (LPCWSTR) &ggml_d3d12_shader_cache_dir, &module) ||
         GetModuleFileNameW(module, path, MAX_PATH) - 1 >= MAX_PATH - 1) {   // 0 = error, MAX_PATH = truncated
         return L"";
     }
     std::wstring dir = path;
     dir = dir.substr(0, dir.find_last_of(L"\\/") + 1) + L"d3d12-shader-cache";
     CreateDirectoryW(dir.c_str(), nullptr);
-    std::wstring name = L"\\0000000000000000.dxil";
-    for (int i = 16; i > 0; i--, h >>= 4) {
-        name[i] = L"0123456789abcdef"[h & 0xf];
-    }
-    return dir + name;
+    return dir;
 }
 
 static std::vector<uint8_t> ggml_d3d12_read_file(const std::wstring & file) {
@@ -740,6 +737,133 @@ static void ggml_d3d12_write_file(const std::wstring & file, const void * data, 
     if (!ok || !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmp.c_str());
     }
+}
+
+// The file name is a hash of the PREPROCESSED source and the compiler arguments except the -D ones (their effect is in
+// the preprocessed text); "#line" lines, blank lines and leading/trailing blanks are dropped. An edit to a comment or to
+// the #if block of other variants then recompiles only the variants whose code really changed. A file under the older
+// raw-source name was compiled from this exact source, so it is copied to the new name on first use: older caches stay
+// valid. Each old -> new pair is kept in keys-dxc2.txt in the cache folder, so a variant is preprocessed only once.
+// Do not add a global salt: a full recompile is slow on weak CPUs.
+static std::string ggml_d3d12_preprocess(IDxcCompiler3 * compiler, const char * source, const std::vector<std::wstring> & args) {
+    std::vector<LPCWSTR> argv;
+    for (const auto & a : args) {
+        argv.push_back(a.c_str());
+    }
+    argv.push_back(L"-P");
+    DxcBuffer src = {};
+    src.Ptr       = source;
+    src.Size      = strlen(source);
+    src.Encoding  = DXC_CP_UTF8;
+    com_ptr<IDxcResult>   result;
+    com_ptr<IDxcBlobUtf8> text;
+    HRESULT status = E_FAIL;
+    if (FAILED(compiler->Compile(&src, argv.data(), (UINT32) argv.size(), nullptr, IID_PPV_ARGS(result.put()))) ||
+        FAILED(result->GetStatus(&status)) || FAILED(status) ||
+        FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(text.put()), nullptr)) || !text) {
+        return "";
+    }
+    return std::string(text->GetStringPointer(), text->GetStringLength());
+}
+
+// the new-name file, filled from the old-name one if needed; the old one if the folder cannot be written
+static std::wstring ggml_d3d12_cache_pick(const std::wstring & file, const std::wstring & old_file) {
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const std::vector<uint8_t> dxil = ggml_d3d12_read_file(old_file);
+        if (!dxil.empty()) {
+            ggml_d3d12_write_file(file, dxil.data(), dxil.size());
+            if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                return old_file;
+            }
+        }
+    }
+    return file;
+}
+
+static std::wstring ggml_d3d12_shader_cache_file(IDxcCompiler3 * compiler, const char * source,
+                                                 const std::vector<std::wstring> & args) {
+    static const bool disabled = getenv("GGML_D3D12_NO_SHADER_CACHE") != nullptr;
+    const std::wstring dir = disabled ? L"" : ggml_d3d12_shader_cache_dir();
+    if (dir.empty()) {
+        return L"";
+    }
+    uint64_t h = ggml_d3d12_fnv(0xcbf29ce484222325ULL, source, strlen(source));
+    for (const auto & a : args) {
+        h = ggml_d3d12_fnv(h, a.c_str(), (a.size() + 1) * sizeof(wchar_t));
+    }
+    // h covers source and arguments: it keys the in-memory result and the stored pairs
+    static std::mutex                        memo_mutex;
+    static std::map<uint64_t, std::wstring>  memo;
+    static std::map<uint64_t, uint64_t>      stored;   // keys-dxc2.txt
+    static bool                              stored_read = false;
+    const std::wstring keys_file = dir + L"\\keys-dxc2.txt";
+    const std::wstring old_file  = ggml_d3d12_hash_file(dir, h);
+    {
+        std::lock_guard<std::mutex> lock(memo_mutex);
+        auto it = memo.find(h);
+        if (it != memo.end()) {
+            return it->second;
+        }
+        if (!stored_read) {
+            stored_read = true;
+            if (FILE * f = _wfopen(keys_file.c_str(), L"rb")) {
+                char line[64];
+                while (fgets(line, sizeof(line), f)) {
+                    // only complete "<16 hex> <16 hex>\n" lines: a line another process is appending is skipped
+                    if (strlen(line) != 34 || line[16] != ' ' || line[33] != '\n' ||
+                        strspn(line, "0123456789abcdef") != 16 || strspn(line + 17, "0123456789abcdef") != 16) {
+                        continue;
+                    }
+                    stored[strtoull(line, nullptr, 16)] = strtoull(line + 17, nullptr, 16);
+                }
+                fclose(f);
+            }
+        }
+        auto st = stored.find(h);
+        if (st != stored.end()) {
+            return memo[h] = ggml_d3d12_cache_pick(ggml_d3d12_hash_file(dir, st->second), old_file);
+        }
+    }
+    std::wstring      file = old_file;   // preprocessing failed: keep the raw-source name
+    const std::string pp   = ggml_d3d12_preprocess(compiler, source, args);
+    if (!pp.empty()) {
+        uint64_t k = ggml_d3d12_fnv(0xcbf29ce484222325ULL, "dxc-2", 5);
+        for (const auto & a : args) {
+            if (a.rfind(L"-D", 0) != 0) {
+                k = ggml_d3d12_fnv(k, a.c_str(), (a.size() + 1) * sizeof(wchar_t));
+            }
+        }
+        const char * p   = pp.data();
+        const char * end = p + pp.size();
+        while (p < end) {
+            const char * e = (const char *) memchr(p, '\n', end - p);
+            const char * next = e ? e + 1 : end;
+            if (!e) {
+                e = end;
+            }
+            while (p < e && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\0')) {
+                e--;
+            }
+            if (e > p && !(e - p >= 5 && memcmp(p, "#line", 5) == 0)) {
+                k = ggml_d3d12_fnv(k, p, e - p);
+                k = ggml_d3d12_fnv(k, "\n", 1);
+            }
+            p = next;
+        }
+        if (FILE * f = _wfopen(keys_file.c_str(), L"ab")) {   // one short append: parallel processes do not mix lines
+            fprintf(f, "%016llx %016llx\n", (unsigned long long) h, (unsigned long long) k);
+            fclose(f);
+        }
+        file = ggml_d3d12_cache_pick(ggml_d3d12_hash_file(dir, k), old_file);
+    } else {
+        static std::once_flag warned;
+        std::call_once(warned, [] { GGML_LOG_WARN("ggml_d3d12: shader preprocessing failed, cache keyed by the raw source\n"); });
+    }
+    std::lock_guard<std::mutex> lock(memo_mutex);
+    return memo[h] = file;
 }
 
 // counts shaders compiled from source (cache hits are not counted) and says so at most once a second,
@@ -859,7 +983,7 @@ static d3d12_pipeline ggml_d3d12_build_pipeline(d3d12_device_ctx &              
         return pipeline;
     }
 #endif
-    const std::wstring   cache_file = ggml_d3d12_shader_cache_file(source, args);
+    const std::wstring   cache_file = ggml_d3d12_shader_cache_file(compiler, source, args);
     for (int attempt = 0;; attempt++) {
         std::vector<uint8_t> dxil   = attempt == 0 ? ggml_d3d12_read_file(cache_file) : std::vector<uint8_t>();
         const bool           cached = !dxil.empty();
@@ -977,7 +1101,8 @@ static void ggml_d3d12_build_pipeline_jobs(d3d12_device_ctx & dev) {
     }
     size_t n_missing = 0;
     for (const auto & j : jobs) {
-        const std::wstring cf = ggml_d3d12_shader_cache_file(j.source, ggml_d3d12_compile_args(j.defines, j.min_sm));
+        const std::wstring cf = ggml_d3d12_shader_cache_file(dev.compiler.get(), j.source,
+                                                             ggml_d3d12_compile_args(j.defines, j.min_sm));
         n_missing += GetFileAttributesW(cf.c_str()) == INVALID_FILE_ATTRIBUTES;
     }
     ggml_d3d12_note_queued(n_missing);
@@ -4806,10 +4931,13 @@ static ggml_guid_t ggml_backend_d3d12_guid(void) {
 
 static void ggml_backend_d3d12_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_d3d12_buffer_context *) buffer->context;
-    if (ctx->dev && ctx->dev->uav_table && ctx->va) {
-        ctx->dev->va_map.erase(ctx->va);
-    }
     if (ctx->dev) {
+        // other backends of this device may be computing or allocating on other threads: va_map and the fields below are
+        // shared. The lock ends before delete ctx, which may drop the last reference to the device (and its mutex).
+        std::lock_guard<std::recursive_mutex> lock(ctx->dev->mutex);
+        if (ctx->dev->uav_table && ctx->va) {
+            ctx->dev->va_map.erase(ctx->va);
+        }
         ctx->dev->spec_valid = false;   // exp411
         ctx->dev->want_res   = nullptr;
     }
