@@ -4931,10 +4931,13 @@ static ggml_guid_t ggml_backend_d3d12_guid(void) {
 
 static void ggml_backend_d3d12_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_d3d12_buffer_context *) buffer->context;
-    if (ctx->dev && ctx->dev->uav_table && ctx->va) {
-        ctx->dev->va_map.erase(ctx->va);
-    }
     if (ctx->dev) {
+        // other backends of this device may be computing or allocating on other threads: va_map and the fields below are
+        // shared. The lock ends before delete ctx, which may drop the last reference to the device (and its mutex).
+        std::lock_guard<std::recursive_mutex> lock(ctx->dev->mutex);
+        if (ctx->dev->uav_table && ctx->va) {
+            ctx->dev->va_map.erase(ctx->va);
+        }
         ctx->dev->spec_valid = false;   // exp411
         ctx->dev->want_res   = nullptr;
     }
