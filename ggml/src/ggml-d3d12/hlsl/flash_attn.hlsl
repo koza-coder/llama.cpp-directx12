@@ -252,7 +252,54 @@ float4 load_v4(uint i) {
 [numthreads(WG_SIZE, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     const uint gi = flat_index(id, nwg_x);
-#if defined(COMBINE)
+#if defined(COMBINE_PAR)
+    // exp1384: one thread per (row, float4 of the output row); the block loop and the online softmax per element are the
+    // same as below, the 32 float4 accumulators of a row are spread over DV / 4 threads (decode has few rows)
+    const uint t  = gi / (DV / 4);
+    const uint dq = gi % (DV / 4);
+    if (t >= n_rows) {
+        return;
+    }
+    const uint row = row0 + t;
+    const uint i2  = row % n_head;
+
+    float4 acc = 0.0f;
+    float M = NEG_INF_SCORE;
+    float S = 0.0f;
+    for (uint b = 0; b < n_blocks; b++) {
+        const uint base = (t * n_blocks + b) * (DV + 1);
+        const float s = LOAD_F32(tmp, base);
+        if (s <= NEG_INF_SCORE) {   // every entry of the block masked
+            continue;
+        }
+        const float4 o = asfloat(tmp.Load4((base + 1 + 4 * dq) * 4));
+        if (s > M) {
+            const float ms = exp(M - s);
+            M = s;
+            acc = acc * ms + o;
+            S = S * ms + 1.0f;
+        } else {
+            const float vs = exp(s - M);
+            acc += vs * o;
+            S += vs;
+        }
+    }
+#if defined(HAS_SINKS)
+    const float sink = LOAD_F32(sinks, offset_sinks + i2);
+    if (sink > M) {
+        const float ms = exp(M - sink);
+        acc *= ms;
+        S = S * ms + 1.0f;
+    } else {
+        S += exp(sink - M);
+    }
+#endif
+    const float inv = S == 0.0f ? 0.0f : 1.0f / S;
+    const uint dst_base = offset_dst + row * DV + 4 * dq;
+    for (uint d4 = 0; d4 < 4; d4++) {
+        STORE_F32(dst, dst_base + d4, acc[d4] * inv);
+    }
+#elif defined(COMBINE)
     const uint t = gi;
     if (t >= n_rows) {
         return;
