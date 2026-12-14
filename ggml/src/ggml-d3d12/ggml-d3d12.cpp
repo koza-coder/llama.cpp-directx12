@@ -2337,12 +2337,17 @@ static const char * ggml_d3d12_float_type_define(ggml_type t, std::vector<std::s
 }
 
 // rms_norm, optionally fused with a following MUL by `wgt` (then `dst` is the MUL node and `norm` the RMS_NORM node)
-// or with a following SCALE by `post_scale` (then `dst` is the SCALE node)
+// or with a following SCALE by `post_scale` (then `dst` is the SCALE node);
+// with `add` (needs `wgt`) the input is add->src[0] + add->src[1], written to `add` as well (fused ADD + RMS_NORM + MUL, `src` = add->src[0])
 static void ggml_d3d12_rms_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_tensor * norm, ggml_tensor * dst, ggml_tensor * wgt,
-                                float post_scale = 1.0f) {
+                                float post_scale = 1.0f, ggml_tensor * add = nullptr) {
     std::vector<std::string> defines;
     if (wgt) {
         defines.push_back("FUSE_MUL");
+    }
+    if (add) {
+        GGML_ASSERT(wgt && src == add->src[0]);
+        defines.push_back("FUSE_ADD");
     }
     if (norm->op == GGML_OP_L2_NORM) {
         defines.push_back("L2_NORM");
@@ -2351,6 +2356,8 @@ static void ggml_d3d12_rms_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_
     const d3d12_binding bs = ggml_d3d12_bind_tensor(src);
     const d3d12_binding bd = ggml_d3d12_bind_tensor(dst);
     const d3d12_binding bw = wgt ? ggml_d3d12_bind_tensor(wgt) : bd;
+    const d3d12_binding bb = add ? ggml_d3d12_bind_tensor(add->src[1]) : bd;
+    const d3d12_binding ba = add ? ggml_d3d12_bind_tensor(add) : bd;
     const uint32_t n_rows  = (uint32_t) ggml_nrows(dst);
     std::vector<uint32_t> params = {
         bs.elem_offset, bd.elem_offset, (uint32_t) (src->nb[0] / 4),
@@ -2362,10 +2369,15 @@ static void ggml_d3d12_rms_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_
         wgt ? (uint32_t) wgt->ne[1] : 1u, wgt ? (uint32_t) wgt->ne[2] : 1u, wgt ? (uint32_t) wgt->ne[3] : 1u,
         wgt ? (uint32_t) (wgt->nb[1] / 4) : 0u, wgt ? (uint32_t) (wgt->nb[2] / 4) : 0u, wgt ? (uint32_t) (wgt->nb[3] / 4) : 0u,
         ggml_d3d12_u32_from_f32(post_scale),
+        add ? bb.elem_offset : 0u, add ? ba.elem_offset : 0u,
     };
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { bs.va, bd.va };
     if (wgt) {
         uavs.push_back(bw.va);
+    }
+    if (add) {
+        uavs.push_back(bb.va);
+        uavs.push_back(ba.va);
     }
     ggml_d3d12_dispatch(dev, pipeline, params, uavs, n_rows);
 }
@@ -3711,22 +3723,58 @@ static void ggml_d3d12_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_tens
     ggml_d3d12_dispatch(dev, pipeline, params, { bs.va, bd.va }, n_rows);
 }
 
+// the f32 weight of a MUL at node i + 1 that can be fused into the RMS_NORM at node i, else nullptr
+static ggml_tensor * ggml_d3d12_rms_norm_mul_weight(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    if (dev.no_fuse || !ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+        return nullptr;
+    }
+    ggml_tensor * norm = cgraph->nodes[i];
+    ggml_tensor * mul  = cgraph->nodes[i + 1];
+    ggml_tensor * w    = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    bool ok = w != norm && w->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) && w->ne[0] == norm->ne[0] &&
+              mul->type == GGML_TYPE_F32 && (mul->src[0] == norm || ggml_are_same_shape(norm, w));
+    for (int d = 1; d < 4; d++) {
+        ok = ok && (w->ne[d] == 1 || w->ne[d] == norm->ne[d]);
+    }
+    return ok ? w : nullptr;
+}
+
+// exp1434: ADD at node i whose result feeds the RMS_NORM + MUL at i + 1, i + 2 (the residual add before every pre-norm):
+// one dispatch writes the sum (still read later as the residual) and the normalised product. SmolVLA on the MTT S80 pays
+// ~0.1 ms per dispatch (exp1427-1431). GGML_D3D12_ADD_RMS=0 turns it off. Returns nodes consumed, 0 = not fused.
+static int ggml_d3d12_encode_add_rms_norm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_D3D12_ADD_RMS"); return e ? atoi(e) != 0 : true; }();
+    if (!on || dev.no_fuse || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * add  = cgraph->nodes[i];
+    ggml_tensor * norm = cgraph->nodes[i + 1];
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != add) {
+        return 0;
+    }
+    ggml_tensor * a = add->src[0];
+    ggml_tensor * b = add->src[1];
+    if (add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) ||
+        ggml_is_empty(add)) {
+        return 0;
+    }
+    ggml_tensor * w = ggml_d3d12_rms_norm_mul_weight(dev, cgraph, i + 1);
+    if (!w) {
+        return 0;
+    }
+    ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 3);
+    ggml_d3d12_rms_norm(dev, a, norm, cgraph->nodes[i + 2], w, 1.0f, add);
+    return 3;
+}
+
 // RMS_NORM at node i followed by a MUL with a broadcastable f32 weight: one dispatch; returns nodes consumed
 static int ggml_d3d12_encode_rms_norm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * norm = cgraph->nodes[i];
-    if (!dev.no_fuse && ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
-        ggml_tensor * mul = cgraph->nodes[i + 1];
-        ggml_tensor * w   = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-        bool ok = w != norm && w->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) && w->ne[0] == norm->ne[0] &&
-                  mul->type == GGML_TYPE_F32 && (mul->src[0] == norm || ggml_are_same_shape(norm, w));
-        for (int d = 1; d < 4; d++) {
-            ok = ok && (w->ne[d] == 1 || w->ne[d] == norm->ne[d]);
-        }
-        if (ok) {
-            ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 2);
-            ggml_d3d12_rms_norm(dev, norm->src[0], norm, mul, w);
-            return 2;
-        }
+    if (ggml_tensor * w = ggml_d3d12_rms_norm_mul_weight(dev, cgraph, i)) {
+        ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 2);
+        ggml_d3d12_rms_norm(dev, norm->src[0], norm, cgraph->nodes[i + 1], w);
+        return 2;
     }
     // RMS_NORM + SCALE without bias (the q/k norm before GATED_DELTA_NET)
     if (!dev.no_fuse && ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE })) {
@@ -4602,6 +4650,10 @@ static int ggml_d3d12_encode_nodes(d3d12_device_ctx & dev, const ggml_cgraph * c
             const int n = ggml_d3d12_encode_multi_add(dev, cgraph, i);
             if (n > 0) {
                 return n;
+            }
+            const int n2 = ggml_d3d12_encode_add_rms_norm(dev, cgraph, i);
+            if (n2 > 0) {
+                return n2;
             }
         }
         if (node->op == GGML_OP_SOFT_MAX) {
