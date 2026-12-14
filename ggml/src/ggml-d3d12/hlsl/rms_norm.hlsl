@@ -4,11 +4,17 @@
 // L2_NORM: dst = src / max(sqrt(sum(src^2)), eps) instead
 // post_scale multiplies the result (1 unless a following SCALE is fused)
 // FUSE_MUL: dst *= wgt, with wgt broadcast over dims 1..3 like ggml_mul (fused RMS_NORM + MUL)
+// FUSE_ADD (with FUSE_MUL; src, addb and sum contiguous, same shape): the input is src + addb, written to sum (the ADD node,
+// still read later as the residual) and normalised in the same dispatch (fused ADD + RMS_NORM + MUL)
 
 RWByteAddressBuffer src : register(u0);
 RWByteAddressBuffer dst : register(u1);
 #if defined(FUSE_MUL)
 RWByteAddressBuffer wgt : register(u2);
+#endif
+#if defined(FUSE_ADD)
+RWByteAddressBuffer addb : register(u3);
+RWByteAddressBuffer sum_out : register(u4);
 #endif
 
 cbuffer Params : register(b0) {
@@ -42,6 +48,10 @@ cbuffer Params : register(b0) {
 
     float post_scale;
 
+    // fused ADD (zeros when not fused)
+    uint offset_addb;
+    uint offset_sum;
+
     uint nwg_x;
 };
 
@@ -59,13 +69,21 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const uint i1 = i % ne1;
     const uint src_row = offset_src + i3 * stride_src3 + i2 * stride_src2 + i1 * stride_src1;
     const uint dst_row = offset_dst + i3 * stride_dst3 + i2 * stride_dst2 + i1 * stride_dst1;
+#if defined(FUSE_ADD)
+    const uint rel = src_row - offset_src;   // contiguous, same shape: the same element offset in addb and sum
+#endif
 #if defined(FUSE_MUL)
     const uint w_row = offset_w + (i3 % w_ne3) * w_s3 + (i2 % w_ne2) * w_s2 + (i1 % w_ne1) * w_s1;
 #endif
 
     float sum = 0;
     for (uint col = gtid.x; col < ne0; col += WG_SIZE) {
+#if defined(FUSE_ADD)
+        const float v = LOAD_F32(src, src_row + col) + LOAD_F32(addb, offset_addb + rel + col);
+        STORE_F32(sum_out, offset_sum + rel + col, v);
+#else
         const float v = LOAD_F32(src, src_row + col * stride_src0);
+#endif
         sum += v * v;
     }
     scratch[gtid.x] = sum;
@@ -83,7 +101,12 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #endif
 
     for (uint c = gtid.x; c < ne0; c += WG_SIZE) {
+#if defined(FUSE_ADD)
+        // the sum this thread stored in the first loop: sum may share memory with src or addb (in-place ADD)
+        float v = LOAD_F32(sum_out, offset_sum + rel + c) * scale;
+#else
         float v = LOAD_F32(src, src_row + c * stride_src0) * scale;
+#endif
 #if defined(FUSE_MUL)
         v *= LOAD_F32(wgt, w_row + c);
 #endif
