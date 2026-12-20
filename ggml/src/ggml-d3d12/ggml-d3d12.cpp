@@ -1498,6 +1498,11 @@ static void ggml_d3d12_binary_op(d3d12_device_ctx & dev, ggml_tensor * src0, ggm
     if (dst->type == GGML_TYPE_F16) {
         defines.push_back("USE_16BIT");
     }
+    // In-place operations on permuted views must write back at the input strides.
+    if (!ggml_is_contiguous(dst)) {
+        GGML_ASSERT(ggml_are_same_stride(src0, dst));
+        defines.push_back("DST_SRC0_STRIDES");
+    }
     d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "binary", hlsl_binary, defines);
 
     const d3d12_binding b0 = ggml_d3d12_bind_tensor(src0);
@@ -2766,14 +2771,19 @@ static void ggml_d3d12_pad(d3d12_device_ctx & dev, ggml_tensor * src, ggml_tenso
     const d3d12_binding bs = ggml_d3d12_bind_tensor(src);
     const d3d12_binding bd = ggml_d3d12_bind_tensor(dst);
     const uint32_t      ne = (uint32_t) ggml_nelements(dst);
+    // Reduce circular offsets to one period before the shader's unsigned subtraction.
+    auto left_pad = [&](int dim) {
+        const int32_t pad = ggml_get_op_params_i32(dst, 2 * dim);
+        const int64_t size = src->ne[dim];
+        return (uint32_t) (circular && size > 0 ? (pad % size + size) % size : pad);
+    };
     const std::vector<uint32_t> params = {
         bs.elem_offset, bd.elem_offset,
         (uint32_t) (src->nb[0] / 4), (uint32_t) (src->nb[1] / 4),
         (uint32_t) (src->nb[2] / 4), (uint32_t) (src->nb[3] / 4),
         (uint32_t) src->ne[0], (uint32_t) src->ne[1], (uint32_t) src->ne[2], (uint32_t) src->ne[3],
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], ne,
-        (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 2),
-        (uint32_t) ggml_get_op_params_i32(dst, 4), (uint32_t) ggml_get_op_params_i32(dst, 6),
+        left_pad(0), left_pad(1), left_pad(2), left_pad(3),
     };
     ggml_d3d12_dispatch(dev, pipeline, params, { bs.va, bd.va }, CEIL_DIV(ne, (uint32_t) D3D12_WG_SIZE));
 }
@@ -5440,7 +5450,8 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
         case GGML_OP_MUL:
         case GGML_OP_DIV:
             return (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && ctx->caps.native_16bit)) &&
-                   src0->type == op->type && src1->type == op->type;
+                   src0->type == op->type && src1->type == op->type &&
+                   (ggml_is_contiguous(op) || ggml_are_same_stride(src0, op));
         case GGML_OP_SCALE:
             return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32;
         case GGML_OP_SET_ROWS:
