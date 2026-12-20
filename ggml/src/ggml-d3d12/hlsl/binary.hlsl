@@ -84,5 +84,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
     const float a = LOAD(src0, src0_i);
     const float b = LOAD(src1, src1_i);
+#ifdef DST_SRC0_STRIDES
+    STORE(dst, offset_dst + (src0_i - offset_src0), op(a, b));
+#else
     STORE(dst, offset_dst + idx, op(a, b));
+#endif
 }
