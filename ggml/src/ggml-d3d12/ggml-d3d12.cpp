@@ -533,6 +533,12 @@ static void ggml_d3d12_report_dred(d3d12_device_ctx & dev) {
     }
 }
 
+// Moore Threads GPUs run a little faster on a compute-only queue (MTT S80: tg +1.2 %, exp1533). GGML_D3D12_COMPUTE_QUEUE=0 / 1 = off / on for every GPU
+static D3D12_COMMAND_LIST_TYPE ggml_d3d12_list_type(const d3d12_device_ctx & dev) {
+    static const char * e = getenv("GGML_D3D12_COMPUTE_QUEUE");
+    return (e ? atoi(e) != 0 : dev.vendor_id == 0x1ED5) ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
+}
+
 // exp411: execute the tail copy of the graph's last node right behind the graph list; returns the fence value to wait for
 static uint64_t ggml_d3d12_tail_copy(d3d12_device_ctx & dev) {
     if (!dev.readback_buf) {
@@ -540,9 +546,9 @@ static uint64_t ggml_d3d12_tail_copy(d3d12_device_ctx & dev) {
         GGML_ASSERT(dev.readback_buf);
     }
     if (!dev.tail_list) {
-        ggml_d3d12_check(dev.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(dev.tail_alloc.put())),
+        ggml_d3d12_check(dev.device->CreateCommandAllocator(ggml_d3d12_list_type(dev), IID_PPV_ARGS(dev.tail_alloc.put())),
                          "CreateCommandAllocator (tail)");
-        ggml_d3d12_check(dev.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, dev.tail_alloc.get(), nullptr,
+        ggml_d3d12_check(dev.device->CreateCommandList(0, ggml_d3d12_list_type(dev), dev.tail_alloc.get(), nullptr,
                                                        IID_PPV_ARGS(dev.tail_list.put())), "CreateCommandList (tail)");
     } else {
         // the previous tail list finished: every submit_and_wait waits for the value of its own tail list
@@ -2040,8 +2046,26 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
     if (rpt2) {
         defines.push_back("RPT2");
     }
+    // exp1536 (measured in exp1534/exp1535): the MTT S80 is busy only from ~50000 threads on, whole-number operations and shifts are slow there.
+    // Kernel with the blocks of a row split over SPLIT_S groups of 128 threads and SPLIT_M rows per thread that share the src1 values.
+    // GGML_D3D12_MV_SPLIT=0 turns it off, 2 turns it on for every GPU
+    static const int split_env = [] { const char * e = getenv("GGML_D3D12_MV_SPLIT"); return e ? atoi(e) : 1; }();
+    const bool split = (split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) && one_col && !multi_col && !ncols_fixed && !rpt2 && src1->type == GGML_TYPE_F32 &&
+                       (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    uint32_t split_m = 0;
+    if (split) {
+        uint64_t rows = 0;
+        for (const auto & m : mats) {
+            rows += (uint64_t) m.dst->ne[0];
+        }
+        split_m = rows <= 2048 ? 1u : 2u;
+        const uint32_t split_s = rows <= 2048 ? 4u : 2u;
+        defines.push_back("SPLIT_S=" + std::to_string(split_s));
+        defines.push_back("SPLIT_M=" + std::to_string(split_m));
+        defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
+    }
     d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
-    const uint32_t rows_per_wg = (D3D12_WG_SIZE / tpr) * (rpt2 ? 2u : 1u);
+    const uint32_t rows_per_wg = split ? 16u * split_m : (D3D12_WG_SIZE / tpr) * (rpt2 ? 2u : 1u);
 
     const d3d12_binding b1 = ggml_d3d12_bind_tensor(src1);
     const size_t        t0 = ggml_type_size(src0->type);   // block size in bytes for quant types
@@ -5156,9 +5180,9 @@ static void ggml_backend_d3d12_buffer_set_tensor(ggml_backend_buffer_t buffer, g
             void *      p       = nullptr;
             ggml_d3d12_check(dev.small_buf->Map(0, &no_read, &p), "ID3D12Resource::Map (small upload)");
             dev.small_ptr = (uint8_t *) p;
-            ggml_d3d12_check(dev.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(dev.small_alloc.put())),
+            ggml_d3d12_check(dev.device->CreateCommandAllocator(ggml_d3d12_list_type(dev), IID_PPV_ARGS(dev.small_alloc.put())),
                              "CreateCommandAllocator (small)");
-            ggml_d3d12_check(dev.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, dev.small_alloc.get(), nullptr,
+            ggml_d3d12_check(dev.device->CreateCommandList(0, ggml_d3d12_list_type(dev), dev.small_alloc.get(), nullptr,
                                                            IID_PPV_ARGS(dev.small_list.put())), "CreateCommandList (small)");
             dev.small_list->Close();
         }
@@ -6148,20 +6172,20 @@ static bool ggml_d3d12_init_device(d3d12_device_ctx & dev, ggml_backend_dev_t gg
     }
     // queue, allocator, command list, fence
     D3D12_COMMAND_QUEUE_DESC qdesc = {};
-    qdesc.Type                     = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qdesc.Type                     = ggml_d3d12_list_type(dev);
     qdesc.Priority                 = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     qdesc.Flags                    = D3D12_COMMAND_QUEUE_FLAG_NONE;
     hr = dev.device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(dev.queue.put()));
     if (FAILED(hr)) { GGML_LOG_ERROR("ggml_d3d12: CreateCommandQueue failed 0x%08lx\n", (unsigned long) hr); return false; }
-    hr = dev.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(dev.allocator.put()));
+    hr = dev.device->CreateCommandAllocator(ggml_d3d12_list_type(dev), IID_PPV_ARGS(dev.allocator.put()));
     if (FAILED(hr)) { GGML_LOG_ERROR("ggml_d3d12: CreateCommandAllocator failed 0x%08lx\n", (unsigned long) hr); return false; }
-    hr = dev.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, dev.allocator.get(), nullptr, IID_PPV_ARGS(dev.cmd_list.put()));
+    hr = dev.device->CreateCommandList(0, ggml_d3d12_list_type(dev), dev.allocator.get(), nullptr, IID_PPV_ARGS(dev.cmd_list.put()));
     if (FAILED(hr)) { GGML_LOG_ERROR("ggml_d3d12: CreateCommandList failed 0x%08lx\n", (unsigned long) hr); return false; }
     dev.cmd_list->Close();
     for (int k = 0; k < D3D12_SPARE_LISTS; k++) {
-        hr = dev.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(dev.spare_alloc[k].put()));
+        hr = dev.device->CreateCommandAllocator(ggml_d3d12_list_type(dev), IID_PPV_ARGS(dev.spare_alloc[k].put()));
         if (FAILED(hr)) { GGML_LOG_ERROR("ggml_d3d12: CreateCommandAllocator failed 0x%08lx\n", (unsigned long) hr); return false; }
-        hr = dev.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, dev.spare_alloc[k].get(), nullptr, IID_PPV_ARGS(dev.spare_list[k].put()));
+        hr = dev.device->CreateCommandList(0, ggml_d3d12_list_type(dev), dev.spare_alloc[k].get(), nullptr, IID_PPV_ARGS(dev.spare_list[k].put()));
         if (FAILED(hr)) { GGML_LOG_ERROR("ggml_d3d12: CreateCommandList failed 0x%08lx\n", (unsigned long) hr); return false; }
         dev.spare_list[k]->Close();
         dev.spare_list[k]->SetName(L"ggml_d3d12_list");
