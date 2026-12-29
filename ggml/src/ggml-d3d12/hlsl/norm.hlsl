@@ -2,9 +2,14 @@
 
 // NORM (layer norm without weights), one workgroup per row, f32 only:
 // dst = (src - mean) / sqrt(mean((src - mean)^2) + eps)
+// exp1567: FUSE_MUL: times wgt, FUSE_ADD: plus bias (a layer norm in one dispatch), both broadcast over dims 1..3
 
 RWByteAddressBuffer src : register(u0);
 RWByteAddressBuffer dst : register(u1);
+#if defined(FUSE_MUL)
+RWByteAddressBuffer wgt  : register(u2);
+RWByteAddressBuffer bias : register(u3);
+#endif
 
 cbuffer Params : register(b0) {
     uint offset_src;
@@ -26,6 +31,10 @@ cbuffer Params : register(b0) {
 
     float eps;
 
+#if defined(FUSE_MUL)
+    uint offset_w, w_ne1, w_ne2, w_ne3, w_s1, w_s2, w_s3;
+    uint offset_b, b_ne1, b_ne2, b_ne3, b_s1, b_s2, b_s3;
+#endif
     uint nwg_x;
 };
 
@@ -58,6 +67,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync();
     }
     const float mean = scratch[0] / (float) ne0;
+    GroupMemoryBarrierWithGroupSync();   // every thread has to read the sum before thread 0 stores its part of the variance there
 
     // pass 2: variance around the mean
     float var = 0;
@@ -75,7 +85,18 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
     const float scale = 1.0f / sqrt(scratch[0] / (float) ne0 + eps);
 
+#if defined(FUSE_MUL)
+    const uint w_row = offset_w + (i3 % w_ne3) * w_s3 + (i2 % w_ne2) * w_s2 + (i1 % w_ne1) * w_s1;
+    const uint b_row = offset_b + (i3 % b_ne3) * b_s3 + (i2 % b_ne2) * b_s2 + (i1 % b_ne1) * b_s1;
+#endif
     for (uint c = gtid.x; c < ne0; c += WG_SIZE) {
-        STORE_F32(dst, dst_row + c, (LOAD_F32(src, src_row + c * stride_src0) - mean) * scale);
+        float v = (LOAD_F32(src, src_row + c * stride_src0) - mean) * scale;
+#if defined(FUSE_MUL)
+        v *= LOAD_F32(wgt, w_row + c);
+#endif
+#if defined(FUSE_ADD)
+        v += LOAD_F32(bias, b_row + c);
+#endif
+        STORE_F32(dst, dst_row + c, v);
     }
 }

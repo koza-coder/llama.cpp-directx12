@@ -21,6 +21,21 @@ float ue4m3_to_f32_half(uint x) {
     return raw * 0.5f;
 }
 
+#if defined(IQ_NOSH)
+// exp1575: shifts are the slowest operation of the MTT S80. The 4 bytes of a grid word are masked, not shifted (byte b comes out 256^b too large,
+// IQ_P0 scales the finished sums once), and the sign bits are tested in place. IQ_NOSH = 1: compare and select, 2: 1 - 2 * bit with one mad.
+static const float4 IQ_P0 = float4(1.0f, 1.0f / 256.0f, 1.0f / 65536.0f, 1.0f / 16777216.0f);
+float4 iq_sum4(uint g, uint sg, uint4 bits, float4 y) {
+    const float4 w = (float4) (g.xxxx & uint4(0xFFu, 0xFF00u, 0xFF0000u, 0xFF000000u));
+#if IQ_NOSH == 2
+    return w * y * mad((float4) (sg.xxxx & bits), -2.0f / (float4) bits, 1.0f);
+#else
+    const uint4 b = sg.xxxx & bits;
+    return w * float4(b.x != 0u ? -y.x : y.x, b.y != 0u ? -y.y : y.y, b.z != 0u ? -y.z : y.z, b.w != 0u ? -y.w : y.w);
+#endif
+}
+#define IQ_SUM8(g1, g2, sg, ya, yb) (iq_sum4(g1, sg, uint4(1u, 2u, 4u, 8u), ya) + iq_sum4(g2, sg, uint4(16u, 32u, 64u, 128u), yb))
+#endif
 static const uint POW3_TQ1[5] = { 1, 3, 9, 27, 81 };
 // one ternary digit of a tq1_0 byte: ((byte * 3^n) & 255) * 3 >> 8, minus 1
 float tq1_digit(uint b, uint n) {
@@ -1008,6 +1023,9 @@ void dot_row(RWByteAddressBuffer src0, uint src0_base, uint lane, uint ncols, ui
         LOAD_U32_UNALIGNED(src0, base + 6 + 8 * s, q1);
         const uint ys = (src1_base[0] + blk * 256 + s * 32) * 4;
         float sum = 0.0f;
+#if defined(IQ_NOSH)
+        float4 sum4 = 0.0f;
+#endif
         IQ_LUNROLL for (uint l = IQ_L0; l < IQ_L1; l++) {
             const uint q = (l < 2 ? q0 : q1) >> (16u * (l & 1u));
 #if defined(SRC0_IQ3_XXS)
@@ -1021,9 +1039,15 @@ void dot_row(RWByteAddressBuffer src0, uint src0_base, uint lane, uint ncols, ui
 #endif
             const float4 ya = asfloat(src1.Load4(ys + 32 * l));
             const float4 yb = asfloat(src1.Load4(ys + 32 * l + 16));
+#if defined(IQ_NOSH)
+            sum4 += IQ_SUM8(g1, g2, sg, ya, yb);
+        }
+        sum = dot(sum4, IQ_P0);
+#else
             sum += IQ_SV(g1, 0, sg, 0) * ya.x + IQ_SV(g1, 1, sg, 1) * ya.y + IQ_SV(g1, 2, sg, 2) * ya.z + IQ_SV(g1, 3, sg, 3) * ya.w +
                    IQ_SV(g2, 0, sg, 4) * yb.x + IQ_SV(g2, 1, sg, 5) * yb.y + IQ_SV(g2, 2, sg, 6) * yb.z + IQ_SV(g2, 3, sg, 7) * yb.w;
         }
+#endif
         acc[0] += db * sum;
     }
 #undef IQ_SV
@@ -1155,6 +1179,9 @@ void dot_row(RWByteAddressBuffer src0, uint src0_base, uint lane, uint ncols, ui
         const float db1 = d * (0.5f + (float) ((sc >> 4) & 0xFu)) * 0.25f;
 #endif
         float sum = 0.0f;
+#if defined(IQ_NOSH)
+        float4 sum4 = 0.0f;
+#endif
         IQ_LUNROLL for (uint l = IQ_L0; l < IQ_L1; l++) {
 #if defined(SRC0_IQ2_S)
             const uint  gi = byte_of(qw, l) | (((qh >> (2u * l)) & 3u) << 8);
@@ -1178,9 +1205,15 @@ void dot_row(RWByteAddressBuffer src0, uint src0_base, uint lane, uint ncols, ui
 #endif
             const float4 ya = asfloat(src1.Load4(ys + 32 * l));
             const float4 yb = asfloat(src1.Load4(ys + 32 * l + 16));
+#if defined(IQ_NOSH)
+            sum4 += dl * IQ_SUM8(g1, g2, sg, ya, yb);
+        }
+        sum = dot(sum4, IQ_P0);
+#else
             sum += dl * (IQ_SV(g1, 0, sg, 0) * ya.x + IQ_SV(g1, 1, sg, 1) * ya.y + IQ_SV(g1, 2, sg, 2) * ya.z + IQ_SV(g1, 3, sg, 3) * ya.w +
                          IQ_SV(g2, 0, sg, 4) * yb.x + IQ_SV(g2, 1, sg, 5) * yb.y + IQ_SV(g2, 2, sg, 6) * yb.z + IQ_SV(g2, 3, sg, 7) * yb.w);
         }
+#endif
         acc[0] += sum;
     }
 #undef IQ_SV
@@ -1350,6 +1383,78 @@ void dot_row(RWByteAddressBuffer src0, uint src0_base, uint lane, uint ncols, ui
                 const uint byte = byte_of(q, b);
                 ACC(KVALUES_MXFP4[byte & 0xFu] * d, blk * 64 + s * 16 + w * 4 + b);
                 ACC(KVALUES_MXFP4[byte >> 4] * d, blk * 64 + s * 16 + 8 + w * 4 + b);
+            }
+        }
+    }
+#elif defined(SRC0_PTQ1_0) && defined(TILED_DOT_ROW)
+    // exp1637: elements 32 sb .. 32 sb + 31 of the row (layout: next branch), 8 at a time
+    for (uint sb = lane; sb < k / 32; sb += TPR) {
+        const uint  blk  = sb / 4;
+        const uint  base = (src0_base + blk) * 28;
+        const uint  tail = src0.Load(base + 24);
+        const float d    = f16tof32(tail >> 16);
+        [unroll] for (uint g = 0; g < 4; g++) {
+            const uint e = (sb % 4) * 32 + g * 8;
+            if (e < 120) {
+                const uint  n = e < 80 ? e / 16 : (e - 80) / 8;
+                const uint2 q = src0.Load2(base + (e < 80 ? (g & 1u) * 8 : 16));
+                [unroll] for (uint b = 0; b < 8; b++) {
+                    ACC(tq1_digit(byte_of(q[b / 4], b % 4), n) * d, sb * 32 + g * 8 + b);
+                }
+            } else {
+                [unroll] for (uint b = 0; b < 8; b++) {
+                    ACC(tq1_digit(byte_of(tail, b % 2), b / 2) * d, sb * 32 + g * 8 + b);
+                }
+            }
+        }
+    }
+#elif defined(SRC0_PTQ1_0)
+    // exp1637: block of 128 (28 bytes): qs[24] (5 digits per byte), qh[2] (4 digits per byte), f16 d. Element of digit n:
+    // qs byte m < 16: n*16 + m; qs byte 16 + m: 80 + n*8 + m; qh byte h: 120 + n*2 + h.
+    // 6 units per block, one per word of qs; units 0 and 1 take one byte of qh each
+    for (uint sb = lane; sb < (k / 128) * 6; sb += TPR) {
+        const uint  blk  = sb / 6;
+        const uint  w    = sb % 6;
+        const uint  base = (src0_base + blk) * 28;
+        const uint  tail = src0.Load(base + 24);
+        const uint  q    = src0.Load(base + 4 * w);
+        const float d    = f16tof32(tail >> 16);
+        const uint  e0   = blk * 128 + (w < 4 ? 4 * w : 80 + 4 * (w - 4));
+        const uint  step = w < 4 ? 16u : 8u;
+        // two bytes per word half: x = byte * 3^n mod 256, digit = 3 x >> 8
+        uint x0 = q & 0x00FF00FFu, x1 = (q >> 8) & 0x00FF00FFu;
+        [unroll] for (uint n = 0; n < 5; n++) {
+            const uint y0 = x0 * 3, y1 = x1 * 3;
+            ACC(((float) ((y0 >> 8) & 3u) - 1.0f) * d, e0 + n * step);
+            ACC(((float) ((y1 >> 8) & 3u) - 1.0f) * d, e0 + n * step + 1);
+            ACC(((float) ((y0 >> 24) & 3u) - 1.0f) * d, e0 + n * step + 2);
+            ACC(((float) ((y1 >> 24) & 3u) - 1.0f) * d, e0 + n * step + 3);
+            x0 = y0 & 0x00FF00FFu;
+            x1 = y1 & 0x00FF00FFu;
+        }
+        if (w < 2) {
+            [unroll] for (uint n4 = 0; n4 < 4; n4++) {
+                ACC(tq1_digit(byte_of(tail, w), n4) * d, blk * 128 + 120 + n4 * 2 + w);
+            }
+        }
+    }
+#elif defined(SRC0_TQ1_0) && defined(TILED_DOT_ROW)
+    // exp1637: elements 32 sb .. 32 sb + 31 of the row (layout: next branch), 16 at a time
+    for (uint sb = lane; sb < k / 32; sb += TPR) {
+        const uint blk  = sb / 8;
+        const uint base = (src0_base + blk) * 54;
+        uint dbits;
+        LOAD_U16_UNALIGNED(src0, base + 52, dbits);
+        const float d = f16tof32(dbits);
+        [unroll] for (uint g = 0; g < 2; g++) {
+            const uint e = (sb % 8) * 32 + g * 16;
+            const uint n = e < 160 ? e / 32 : (e - 160) / 16;
+            [unroll] for (uint w = 0; w < 4; w++) {
+                uint q;
+                LOAD_U32_UNALIGNED(src0, base + (e < 160 ? g * 16 + 4 * w : e < 240 ? 32 + 4 * w : 48), q);
+                [unroll] for (uint b = 0; b < 4; b++) {
+                    ACC(tq1_digit(byte_of(q, b), e < 240 ? n : w) * d, sb * 32 + g * 16 + w * 4 + b);
+                }
             }
         }
     }

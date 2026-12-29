@@ -2323,6 +2323,249 @@ struct test_gdn_prologue : public test_case {
     }
 };
 
+// the linear attention block of Qwen3.5: q / k norm, decay and beta in front of GATED_DELTA_NET, state CPY, gated norm behind it
+// [GGML_OP_NORM / GGML_OP_RMS_NORM + GGML_OP_MUL + rows * GGML_OP_ADD] + GGML_OP_MUL_MAT + [GGML_OP_ADD (bias)] + [GGML_OP_ADD (residual) or GGML_OP_UNARY]
+struct test_layer_tile_fusion : public test_case {
+    const int norm, rows; const bool bias; const int tail; const int64_t n;   // norm: 0 none, 1 layer norm, 2 RMS; tail: 0 none, 1 residual, 2 GELU_ERF, 3 GELU, 4 RELU, 5 SILU
+
+    std::string vars() override { return VARS_TO_STR5(norm, rows, bias, tail, n); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "LAYER_TILE_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_layer_tile_fusion(int norm, int rows, bool bias, int tail, int64_t n) : norm(norm), rows(rows), bias(bias), tail(tail), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t k = 896, m = 1160;
+        const auto row = [&](int64_t len) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, len); };
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, m), * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        if (norm) {
+            x = ggml_mul(ctx, norm == 1 ? ggml_norm(ctx, x, 1e-5f) : ggml_rms_norm(ctx, x, 1e-5f), row(k));
+            for (int i = 0; i < rows; i++) { x = ggml_add(ctx, x, row(k)); }
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, x);
+        if (bias) { out = ggml_add(ctx, out, row(m)); }
+        switch (tail) {
+            case 1: return ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n), out);
+            case 2: return ggml_gelu_erf(ctx, out);
+            case 3: return ggml_gelu(ctx, out);
+            case 4: return ggml_relu(ctx, out);
+            case 5: return ggml_silu(ctx, out);
+            default: return out;
+        }
+    }
+};
+
+// [GGML_OP_RMS_NORM + GGML_OP_MUL] + GGML_OP_MUL_MAT + GGML_OP_ROPE over its rows as heads; rest > 0: in place, the last heads are not turned
+struct test_mul_mat_rope_fusion : public test_case {
+    const int64_t hd, heads, rest, n; const bool norm, keep;   // keep: the product has a second reader, so it must be written
+
+    std::string vars() override { return VARS_TO_STR6(hd, heads, rest, n, norm, keep); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_ROPE_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_rope_fusion(int64_t hd, int64_t heads, int64_t rest, int64_t n, bool norm, bool keep) : hd(hd), heads(heads), rest(rest), n(n), norm(norm), keep(keep) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> pos(n);
+                for (int64_t i = 0; i < n; i++) { pos[i] = (int32_t) (i * 7 % 300); }
+                ggml_backend_tensor_set(t, pos.data(), 0, n * sizeof(int32_t));
+            } else if (!t->view_src) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t k = 480, m = hd * (heads + rest);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, m), * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n), * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+        if (norm) { x = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k)); }
+        ggml_tensor * p = ggml_mul_mat(ctx, a, x);
+        ggml_tensor * v = ggml_view_3d(ctx, p, hd, heads, n, hd * sizeof(float), p->nb[1], 0);
+        if (rest > 0) {
+            ggml_tensor * q = ggml_rope_inplace(ctx, v, pos, (int) hd, GGML_ROPE_TYPE_NEOX);
+            return ggml_concat(ctx, q, ggml_view_3d(ctx, p, hd, rest, n, hd * sizeof(float), p->nb[1], heads * hd * sizeof(float)), 1);
+        }
+        ggml_tensor * q = ggml_rope(ctx, v, pos, (int) hd, GGML_ROPE_TYPE_NEOX);
+        return keep ? ggml_add(ctx, q, v) : ggml_scale(ctx, q, 2.0f);
+    }
+};
+
+// GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_MUL_MAT (+ GGML_OP_GLU), the start of the attention and of the feed-forward part of a layer
+struct test_norm_mul_mat_fusion : public test_case {
+    const ggml_type type; const int64_t k, m, n, bs; const bool glu, keep;   // keep: the norm has a second reader, so it must be written
+
+    std::string vars() override { return VARS_TO_STR7(type, k, m, n, bs, glu, keep); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "NORM_MUL_MAT_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_norm_mul_mat_fusion(ggml_type type, int64_t k, int64_t m, int64_t n, int64_t bs, bool glu, bool keep) : type(type), k(k), m(m), n(n), bs(bs), glu(glu), keep(keep) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, bs), * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k), * a = ggml_new_tensor_3d(ctx, type, k, 2*m, bs);
+        ggml_tensor * nrm = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w);
+        ggml_tensor * out = ggml_mul_mat(ctx, a, nrm);
+        if (glu) { out = ggml_swiglu(ctx, out); }
+        return keep ? ggml_add(ctx, out, ggml_sum(ctx, nrm)) : out;
+    }
+};
+
+// GGML_OP_MUL_MAT + GGML_OP_GLU, the weight holds the gate rows and then the up rows
+struct test_mul_mat_glu_fusion : public test_case {
+    const ggml_type type; const ggml_glu_op op; const int64_t k, m, n, bs; const bool keep;   // keep: the product has a second reader, so it must not be fused away
+
+    std::string vars() override { return VARS_TO_STR7(type, op, k, m, n, bs, keep); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_GLU_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_glu_fusion(ggml_type type, ggml_glu_op op, int64_t k, int64_t m, int64_t n, int64_t bs, bool keep) : type(type), op(op), k(k), m(m), n(n), bs(bs), keep(keep) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type, k, 2*m, bs), * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, bs), * p = ggml_mul_mat(ctx, a, x);
+        ggml_tensor * out = ggml_glu(ctx, p, op, false);
+        return keep ? ggml_add(ctx, out, ggml_view_3d(ctx, p, m, n, bs, p->nb[1], p->nb[2], 0)) : out;
+    }
+};
+
+// two GGML_OP_MUL_MAT (gate, up) of the same input + GGML_OP_GLU, n columns
+struct test_mul_mat_pair_glu_fusion : public test_case {
+    const ggml_type type; const ggml_glu_op op; const int64_t k, m, n; const bool up_first;
+
+    std::string vars() override { return VARS_TO_STR6(type, op, k, m, n, up_first); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_PAIR_GLU_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_pair_glu_fusion(ggml_type type, ggml_glu_op op, int64_t k, int64_t m, int64_t n, bool up_first) : type(type), op(op), k(k), m(m), n(n), up_first(up_first) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, k, m), * b = ggml_new_tensor_2d(ctx, type, k, m), * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * p = ggml_mul_mat(ctx, a, x), * q = ggml_mul_mat(ctx, b, x);
+        if (gf) { ggml_build_forward_expand(gf, p); }
+        return up_first ? ggml_glu_split(ctx, q, p, op) : ggml_glu_split(ctx, p, q, op);
+    }
+};
+
+// GGML_OP_MUL_MAT + GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL, the end of a layer: the sum stays the residual of the next one
+struct test_mul_mat_add_norm_fusion : public test_case {
+    const ggml_type type; const int64_t k, m; const bool chain; const int64_t n;   // n = columns
+    ggml_tensor * sum_node = nullptr, * norm_node = nullptr;
+
+    std::string vars() override { return VARS_TO_STR5(type, k, m, chain, n); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_ADD_NORM_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { sum_node, norm_node }; }
+
+    test_mul_mat_add_norm_fusion(ggml_type type, int64_t k, int64_t m, bool chain, int64_t n = 1) : type(type), k(k), m(m), chain(chain), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, k, m), * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n), * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n), * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+        sum_node  = ggml_add(ctx, ggml_mul_mat(ctx, a, x), res);
+        ggml_set_name(sum_node, "sum");
+        norm_node = ggml_mul(ctx, ggml_rms_norm(ctx, sum_node, 1e-6f), w);
+        ggml_set_name(norm_node, "norm");
+        if (chain) {   // a second product of the norm, back to the residual, with its own norm
+            ggml_tensor * b = ggml_new_tensor_2d(ctx, type, m, m);
+            ggml_tensor * s = ggml_add(ctx, ggml_mul_mat(ctx, b, norm_node), sum_node);
+            return ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, s, 1e-6f), w), s);
+        }
+        return ggml_add(ctx, norm_node, sum_node);
+    }
+};
+
+struct test_gated_delta_net_block_fusion : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const bool    bias;
+
+    ggml_tensor * cpy_node = nullptr;
+    ggml_tensor * out_node = nullptr;
+
+    std::string vars() override { return VARS_TO_STR5(head_count, head_size, n_seq_tokens, n_seqs, bias); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "GATED_DELTA_NET_BLOCK_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node, out_node }; }
+
+    test_gated_delta_net_block_fusion(int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs, bool bias = false)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), bias(bias) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = head_size, H = head_count, T = n_seq_tokens, N = n_seqs, D = S * S * H;
+        const size_t  es = sizeof(float);
+        ggml_tensor * qkv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3 * S * H, T, N);
+        ggml_set_name(qkv, "qkv");
+        ggml_tensor * p[3];
+        for (int j = 0; j < 3; j++) {
+            p[j] = ggml_view_4d(ctx, qkv, S, H, T, N, S * es, qkv->nb[1], qkv->nb[2], j * S * H * es);
+        }
+        ggml_tensor * alpha = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, T, N);
+        ggml_tensor * a     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * b     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, N);
+        ggml_tensor * z     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, N);
+        ggml_tensor * w     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, N);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, N);
+        ggml_set_name(alpha, "alpha");
+        ggml_set_name(state, "state");
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * q = ggml_scale(ctx, ggml_rms_norm(ctx, p[0], 1e-6f), 1.0f / sqrtf((float) S));
+        ggml_tensor * k = ggml_scale(ctx, ggml_rms_norm(ctx, p[1], 1e-6f), 1.0f / sqrtf((float) S));
+        ggml_tensor * g = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, bias ? ggml_add(ctx, ggml_scale(ctx, alpha, 0.5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H)) : alpha), a), 1, H, T, N);
+        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, p[2], g, ggml_sigmoid(ctx, b), state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * src = ggml_view_2d(ctx, gdn, D, N, D * es, S * H * T * N * es);
+        cpy_node = ggml_cpy(ctx, src, ggml_view_2d(ctx, cache, D, N, D * es, 0));
+        ggml_set_name(cpy_node, "gdn_cache_cpy");
+        ggml_tensor * out = ggml_view_4d(ctx, gdn, S, H, T, N, S * es, S * H * es, S * H * T * es, 0);
+        out_node = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), w), ggml_silu(ctx, z));
+        ggml_set_name(out_node, "gated_norm");
+        return ggml_add(ctx, ggml_sum(ctx, cpy_node), ggml_sum(ctx, out_node));
+    }
+};
+
+// GGML_OP_CONCAT (old convolution state, new word) + GGML_OP_CPY (new state) + GGML_OP_SSM_CONV + GGML_UNARY_OP_SILU, as in Qwen3.5
+struct test_ssm_conv_state_fusion : public test_case {
+    const int64_t n_old, nr, n_t;
+    const bool    in_place, silu;
+
+    ggml_tensor * cpy_node = nullptr;
+    ggml_tensor * out_node = nullptr;
+
+    std::string vars() override { return VARS_TO_STR5(n_old, nr, n_t, in_place, silu); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SSM_CONV_STATE_FUSION"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node, out_node }; }
+
+    test_ssm_conv_state_fusion(int64_t n_old, int64_t nr, int64_t n_t, bool in_place, bool silu) : n_old(n_old), nr(nr), n_t(n_t), in_place(in_place), silu(silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_old * nr, 3);   // three cells, the middle one is ours
+        ggml_tensor * other = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_old * nr);
+        ggml_tensor * x     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nr, n_t), 0.5f);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_old + 1, nr);
+        ggml_tensor * cell  = ggml_view_2d(ctx, cache, n_old * nr, 1, cache->nb[1], cache->nb[1]);
+        ggml_tensor * state = ggml_reshape_3d(ctx, in_place ? cell : other, n_old, nr, 1);
+        ggml_tensor * cat   = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+        ggml_tensor * last  = ggml_view_3d(ctx, cat, n_old, nr, 1, cat->nb[1], cat->nb[2], n_t * cat->nb[0]);
+        cpy_node = ggml_cpy(ctx, last, ggml_view_3d(ctx, cache, n_old, nr, 1, n_old * cache->nb[0], cache->nb[1], cache->nb[1]));
+        ggml_set_name(cpy_node, "new_state");
+        out_node = ggml_ssm_conv(ctx, cat, w);
+        if (silu) {
+            out_node = ggml_silu(ctx, out_node);
+        }
+        ggml_set_name(out_node, "conv_out");
+        return ggml_add(ctx, cpy_node, ggml_sum(ctx, out_node));   // CPY before SSM_CONV, its first reader behind it
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -4775,6 +5018,65 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_epilogue_alias(mode));
     }
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
+    for (int64_t n : { 16, 50, 177 }) {
+        for (bool norm : { false, true }) {
+            for (bool keep : { false, true }) {
+                test_cases.emplace_back(new test_mul_mat_rope_fusion(64, 15, 0, n, norm, keep));
+                test_cases.emplace_back(new test_mul_mat_rope_fusion(32, 5, 0, n, norm, keep));
+            }
+            test_cases.emplace_back(new test_mul_mat_rope_fusion(64, 20, 5, n, norm, false));
+            test_cases.emplace_back(new test_mul_mat_rope_fusion(16, 9, 2, n, norm, false));
+        }
+    }
+    for (int norm : { 0, 1, 2 }) {
+        for (int rows = 0; rows <= (norm ? 2 : 0); rows++) {
+            for (bool bias : { false, true }) {
+                for (int tail = 0; tail < 6; tail++) {
+                    test_cases.emplace_back(new test_layer_tile_fusion(norm, rows, bias, tail, 50));
+                }
+                test_cases.emplace_back(new test_layer_tile_fusion(norm, rows, bias, 2, 177));
+            }
+        }
+    }
+    for (bool glu : { false, true }) {
+        for (int64_t n : { 8, 16, 50, 177 }) {
+            for (int64_t k : { 96, 480, 960 }) {
+                for (int64_t bs : { 1, 2 }) {
+                    test_cases.emplace_back(new test_norm_mul_mat_fusion(GGML_TYPE_F16, k, 1280, n, bs, glu, false));
+                }
+            }
+            test_cases.emplace_back(new test_norm_mul_mat_fusion(GGML_TYPE_F16, 480, 33, n, 1, glu, true));
+        }
+    }
+    for (ggml_glu_op op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+        for (int64_t n : { 8, 16, 50, 177 }) {
+            for (int64_t m : { 1, 33, 1280 }) {
+                for (int64_t bs : { 1, 2 }) {
+                    test_cases.emplace_back(new test_mul_mat_glu_fusion(GGML_TYPE_F16, op, 480, m, n, bs, false));
+                }
+            }
+            test_cases.emplace_back(new test_mul_mat_glu_fusion(GGML_TYPE_F16, op, 480, 64, n, 1, true));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (ggml_glu_op op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+            for (int64_t n : { 1, 2, 3, 4, 5, 8, 9 }) {
+                for (int64_t m : { 33, 1536 }) {
+                    test_cases.emplace_back(new test_mul_mat_pair_glu_fusion(type, op, 1024, m, n, m == 33));
+                }
+            }
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (int64_t m : { 256, 1024, 4096 }) {
+            for (bool chain : { false, true }) {
+                test_cases.emplace_back(new test_mul_mat_add_norm_fusion(type, 1024, m, chain));
+                for (int64_t n : { 2, 3, 4, 8 }) {
+                    test_cases.emplace_back(new test_mul_mat_add_norm_fusion(type, 1024, m, chain, n));
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
@@ -4858,6 +5160,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 mat-vec with short rows and a fused bias (CUDA: one warp per row)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 1003, 256,
         false, 1, 1, false, true, false, false, {1, 1}));
+
+    // gate + up + GLU of one token with rows that are no multiple of a workgroup and several blocks per row
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+            for (int64_t rows : { 33, 1003, 4864 }) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, rows, 1024, false, 1, 1, false, false, true, false, {1, 1}));
+            }
+        }
+    }
 
     for (ggml_type type : base_types) {
         for (bool with_gate : {false, true}) {
@@ -5174,6 +5485,26 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, false, false, false, GGML_TYPE_BF16));
 
     // gdn + cache cpy fusion
+    for (int64_t t : { 1, 2, 5, 8, 9 }) {
+        test_cases.emplace_back(new test_gated_delta_net_block_fusion(4, 32, t, 1));
+        test_cases.emplace_back(new test_gated_delta_net_block_fusion(3, 64, t, 2));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_block_fusion(32, 128, 1, 1));   // Qwen3.5-9B
+    test_cases.emplace_back(new test_gated_delta_net_block_fusion(32, 128, 4, 1));
+    for (int64_t t : { 1, 4 }) {
+        test_cases.emplace_back(new test_gated_delta_net_block_fusion(4, 32, t, 1, true));
+        test_cases.emplace_back(new test_gated_delta_net_block_fusion(3, 64, t, 2, true));
+        test_cases.emplace_back(new test_gated_delta_net_block_fusion(32, 128, t, 1, true));
+    }
+    for (bool in_place : { true, false }) {
+        for (bool silu : { true, false }) {
+            for (int64_t nr : { 7, 768, 12288 }) {
+                test_cases.emplace_back(new test_ssm_conv_state_fusion(3, nr, 1, in_place, silu));
+            }
+            test_cases.emplace_back(new test_ssm_conv_state_fusion(1, 96, 1, in_place, silu));
+            test_cases.emplace_back(new test_ssm_conv_state_fusion(3, 768, 4, in_place, silu));
+        }
+    }
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
