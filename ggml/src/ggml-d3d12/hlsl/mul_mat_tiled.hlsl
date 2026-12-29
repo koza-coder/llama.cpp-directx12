@@ -21,14 +21,22 @@
 // src0 offsets/strides are in elements for float types and in blocks for quant types.
 
 #if defined(BIG_TILE)
+#if defined(SRC0_Q3_K)
+// exp1617: scale i (0..15) of a super-block: 6 bits, the low 4 as nibbles of bytes 0..7, the high 2 in bytes 8..11; minus 32
+int q3k_scale(uint i, uint w0, uint w1, uint w2) {
+    const uint lo = (byte_of((i & 4u) ? w1 : w0, i & 3u) >> (i < 8u ? 0u : 4u)) & 0xFu;
+    const uint hi = (byte_of(w2, i & 3u) >> (2u * (i / 4u))) & 3u;
+    return (int) (lo | (hi << 4)) - 32;
+}
+#endif
 #if defined(BT_DP4A)
 // exp617/exp622: integer-dot variant of the BIG_TILE kernel. Weights stay quantized (Q4_0 nibbles - 8, or Q8_0 bytes) and are packed 4 per word;
 // the f32 columns are quantized to int8 per 32-block (Q8_0 style, scale = amax / 127) while they are staged; the 32-element block product is
 // 8 dot4add_i8packed per output and one scale multiply-add. Needs SM 6.4. Tile 128 x 64 (8 x 4 per thread) or 64 x 32 (4 x 2).
 #if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
 #define A_MODE 1        // value = dl * q - ml (q 0..15): sum = dl * isum - ml * (sum of the int8 column values)
-#elif defined(SRC0_Q6_K)
-#define A_MODE 2        // value = d * sc * (q - 32), one scale per 16 values: sum = sc0 * isum(0..15) + sc1 * isum(16..31)
+#elif defined(SRC0_Q3_K) || defined(SRC0_Q6_K)
+#define A_MODE 2        // value = d * sc * (q - 32) (Q3_K: q - 4), one scale per 16 values: sum = sc0 * isum(0..15) + sc1 * isum(16..31)
 #else
 #define A_MODE 0        // Q4_0 / Q8_0: value = d * q
 #endif
@@ -76,7 +84,7 @@ cbuffer Params : register(b0) {
 
 groupshared uint  Aq[8][TILE_M];
 groupshared float Ad[TILE_M];
-groupshared float Am[TILE_M];   // Q4_K: ml, Q6_K: second scale
+groupshared float Am[TILE_M];   // Q4_K: ml, Q3_K, Q6_K: second scale
 groupshared uint  Bq[8][TILE_N];
 groupshared float Bd[TILE_N];
 groupshared float Bmx[TILE_N][B_PARTS];
@@ -196,6 +204,25 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
                     LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q);
                     LOAD_U32_UNALIGNED(src0, qhbase + 4 * j, qh);
                     aw[j] = ((q >> shift) & 0x0F0F0F0Fu) | (((qh >> s) & 0x01010101u) << 4);
+                }
+#elif defined(SRC0_Q3_K)
+                // exp1618: super-block of 256 (110 bytes): 32 bytes hm, 64 bytes of 2-bit values, 12 bytes of 6-bit scales, f16 d; one scale per thread of a row
+                const uint blk  = kt / 256;
+                const uint s    = (kt % 256) / 32;
+                const uint base = (a_batch + a_r * stride_01 + blk) * 110;
+                uint dbits, sc0, sc1, sc2;
+                LOAD_U16_UNALIGNED(src0, base + 108, dbits);
+                LOAD_U32_UNALIGNED(src0, base + 96, sc0);
+                LOAD_U32_UNALIGNED(src0, base + 100, sc1);
+                LOAD_U32_UNALIGNED(src0, base + 104, sc2);
+                ad = f16tof32(dbits) * (float) q3k_scale(2 * s + a_part, sc0, sc1, sc2);
+                const uint shift = 2u * (s % 4);
+                [unroll] for (uint j = 0; j < A_WORDS; j++) {
+                    uint q, hm;
+                    LOAD_U32_UNALIGNED(src0, base + 32 + 32 * (s / 4) + 16 * a_part + 4 * j, q);
+                    LOAD_U32_UNALIGNED(src0, base + 16 * a_part + 4 * j, hm);
+                    const uint v = ((q >> shift) & 0x03030303u) | (((hm >> s) & 0x01010101u) << 2);
+                    aw[j] = ((v | 0x80808080u) - 0x04040404u) ^ 0x80808080u;   // v - 4 per byte, no borrows
                 }
 #elif defined(SRC0_Q6_K)
                 // super-block of 256: 128 bytes ql, 64 bytes qh, 16 int8 scales, f16 d; the two threads of a row take one scale each
@@ -445,9 +472,9 @@ static const float BT_KV_IQ4NL[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
 #define TILE_M BT_TM
 #define TILE_N BT_TN
 #define TILE_K 32
-#define NTHREADS 256
 #define REG_M BT_RM
 #define REG_N BT_RN
+#define NTHREADS ((TILE_M / REG_M) * (TILE_N / REG_N))   // 256; exp1560: up to 1024 (cs_5_0 limit)
 #define TH_Y (TILE_M / REG_M)
 #define TH_X (TILE_N / REG_N)
 #if defined(BT_ASPLIT)
@@ -455,13 +482,41 @@ static const float BT_KV_IQ4NL[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
 #else
 #define A_SPLIT (NTHREADS / TILE_M)     // threads per src0 row in the staging
 #endif
+// exp1563: BT_KLOOP 1 = the k loop of the products stays a loop (as in the DX11 kernel, exp1446); BT_REUSE 1 = exp1461 loaders
+#if defined(BT_KLOOP) && BT_KLOOP
+#define BT_KATTR [loop]
+#else
+#define BT_KATTR [unroll]
+#endif
+#ifndef BT_REUSE
+#define BT_REUSE 0
+#endif
 #define A_ELEMS (32 / A_SPLIT)          // block elements per staging thread
+#if NTHREADS / TILE_N > 8
+#define B_PARTS 8                       // at least 4 values per thread; the other threads stay idle there
+#define B_IDLE 1
+#else
 #define B_PARTS (NTHREADS / TILE_N)     // threads per src1 column in the staging
+#endif
 #define B_ELEMS (32 / B_PARTS)
 
 RWByteAddressBuffer src1 : register(u0);
 RWByteAddressBuffer src0 : register(u1);
 RWByteAddressBuffer dst  : register(u2);
+#if defined(BT_BIAS) || defined(BT_RES)
+RWByteAddressBuffer add_bias : register(u3);   // exp1567: one value per row, added to every column
+RWByteAddressBuffer add_res  : register(u4);   // same shape as dst, contiguous
+#endif
+#if defined(BT_PRENORM)
+// exp1590 / exp1592: src1 is the input of an RMS_NORM (BT_CENTER: of a NORM), norm_w the weight of the MUL behind it, norm_b and norm_b2 the
+// rows of the ADDs behind that (one row each)
+RWByteAddressBuffer norm_w  : register(u5);
+RWByteAddressBuffer norm_b  : register(u6);
+RWByteAddressBuffer norm_b2 : register(u7);
+#if !BT_BVEC || defined(SRC1_F16) || defined(K_TAIL)
+#error BT_PRENORM needs f32 columns, float4 loads and k % 32 == 0
+#endif
+#endif
 
 cbuffer Params : register(b0) {
     uint offset_src0;
@@ -480,10 +535,75 @@ cbuffer Params : register(b0) {
     uint broadcast2;
     uint broadcast3;
     uint n_batches;
+#if defined(BT_BIAS) || defined(BT_RES)
+    uint offset_bias;
+    uint offset_res;
+#endif
+#if defined(BT_PRENORM)
+    uint offset_norm_w;
+    uint offset_norm_b;
+    uint offset_norm_b2;
+    float norm_eps;
+#endif
+#if defined(BT_ROPE)
+    uint offset_pos;
+    uint rope_m;        // rows below it are turned, the others only written
+    float theta_scale;
+#endif
     uint nwg_x;
 };
 
-#if BT_HALF && BT_BVEC && BT_LAYOUT == 1 && !defined(SRC1_F16) && (A_ELEMS == 32 || A_ELEMS == 16 || A_ELEMS == 8)
+#if defined(BT_ROPE)
+RWByteAddressBuffer rope_pos : register(u8);   // exp1597: i32 position of every column
+#endif
+#if defined(BT_PRENORM)
+groupshared float Bsq[B_PARTS][TILE_N];   // sum of squares of a column, one part per staging thread
+#endif
+// exp1592: the activation behind the product and its bias, same formulas as unary.hlsl
+float bt_act(float x) {
+#if defined(BT_GELU_ERF)
+    const float z  = x * 0.7071067811865476f;
+    const float az = abs(z);
+    const float t  = 1.0f / (1.0f + 0.3275911f * az);
+    const float y  = 1.0f - (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t) * exp(-az * az);
+    return 0.5f * x * (1.0f + (z >= 0.0f ? y : -y));
+#elif defined(BT_GELU)
+    return 0.5f * x * (1.0f + tanh(clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -9.010913f, 9.010913f)));
+#elif defined(BT_RELU)
+    return x > 0.0f ? x : 0.0f;
+#elif defined(BT_SILU)
+    return x / (1.0f + exp(-x));
+#else
+    return x;
+#endif
+}
+#if defined(BT_LINALG)
+// exp1626: matrix units (Shader Model 6.10). A tile holds one accumulator of LA_M x LA_N values per wave; the tile's weights (row after row) and
+// columns (column after column) are staged as f16, 32 values per K step, and every wave multiplies its part. The accumulator is f32 (LA_ACC).
+// LA_EMU: the same with plain loops instead of the matrix calls, to test everything around them without such a card
+#if defined(BT_SWIGLU) || defined(BT_GEGLU) || defined(BT_ROPE)
+#error BT_LINALG has no GLU and no ROPE
+#endif
+#define HALF_ON 0
+#if (TILE_M / LA_M) * (TILE_N / LA_N) * LA_WS != NTHREADS
+#error one LA_M x LA_N part of the tile per wave
+#endif
+#if defined(LA_EMU)
+#define LA_GS float
+#define LA_F16(x) f16tof32(f32tof16(x))
+#define LA_ATTR
+#else
+#include <dx/linalg.h>
+#define LA_GS float16_t
+#define LA_F16(x) ((float16_t) (x))
+#define LA_ATTR [WaveSize(LA_WS)]
+typedef dx::linalg::Matrix<dx::linalg::ComponentType::F16, LA_M, TILE_K, dx::linalg::MatrixUse::A, dx::linalg::MatrixScope::Wave> LA_MA;
+typedef dx::linalg::Matrix<dx::linalg::ComponentType::F16, TILE_K, LA_N, dx::linalg::MatrixUse::B, dx::linalg::MatrixScope::Wave> LA_MB;
+typedef dx::linalg::Matrix<dx::linalg::ComponentType::LA_ACC, LA_M, LA_N, dx::linalg::MatrixUse::Accumulator, dx::linalg::MatrixScope::Wave> LA_MC;
+#endif
+groupshared LA_GS Ala[TILE_M * TILE_K];
+groupshared LA_GS Bla[TILE_N * TILE_K];
+#elif BT_HALF && BT_BVEC && BT_LAYOUT == 1 && !defined(SRC1_F16) && (A_ELEMS == 32 || A_ELEMS == 16 || A_ELEMS == 8)
 #define HALF_ON 1
 groupshared uint Atile[TILE_K / 2][TILE_M];
 groupshared uint Btile[TILE_K / 2][TILE_N];
@@ -493,7 +613,10 @@ groupshared float Atile[TILE_K][TILE_M];
 groupshared float Btile[TILE_K][TILE_N];
 #endif
 
-[numthreads(NTHREADS, 1, 1)]
+#ifndef LA_ATTR
+#define LA_ATTR
+#endif
+LA_ATTR [numthreads(NTHREADS, 1, 1)]
 void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const uint tid       = gtid.x;
 #if BT_LAYOUT == 1
@@ -502,11 +625,17 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const uint ty        = tid / TH_X;
 #define BT_ROW(i) (ty * REG_M + (i))
 #define BT_COL(j) (tx * REG_N + (j))
+// exp1589: the src0 rows are gate rows, then as many up rows. A tile holds TILE_M / 2 of each, so that values i and i + REG_M / 2 of a
+// thread are a pair: BT_PAIR = the pair's row in the tile, BT_UP = is tile row t an up row
+#define BT_PAIR(t) (((t) / REG_M) * (REG_M / 2) + (t) % (REG_M / 2))
+#define BT_UP(t) ((t) % REG_M >= REG_M / 2)
 #else
     const uint ty        = tid % TH_Y;   // row group: rows ty + TH_Y * i
     const uint tx        = tid / TH_Y;   // column group: columns tx + TH_X * j
 #define BT_ROW(i) (ty + TH_Y * (i))
 #define BT_COL(j) (tx + TH_X * (j))
+#define BT_PAIR(t) ((t) % (TILE_M / 2))
+#define BT_UP(t) ((t) >= TILE_M / 2)
 #endif
     const uint wg_linear = gid.y * nwg_x + gid.x;
 
@@ -531,19 +660,127 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     // staging roles
     const uint a_row  = tid % TILE_M;
     const uint a_part = tid / TILE_M;          // elements a_part * A_ELEMS .. + A_ELEMS - 1 of the block
+#if defined(BT_SWIGLU) || defined(BT_GEGLU)
+    const uint a_pair = row0 / 2 + BT_PAIR(a_row);
+    const uint a_r    = a_pair < m / 2 ? a_pair + (BT_UP(a_row) ? m / 2 : 0) : m;   // m = no such row
+#elif defined(BT_ROPE)
+    // exp1597: values i and i + REG_M / 2 of a thread are the rows r and r + BT_ROPE of one head of 2 * BT_ROPE rows
+    const uint a_pair = BT_PAIR(a_row);
+    const uint a_r    = row0 + a_pair / BT_ROPE * (2 * BT_ROPE) + a_pair % BT_ROPE + (BT_UP(a_row) ? BT_ROPE : 0);
+#else
     const uint a_r    = row0 + a_row;
+#endif
     const uint b_col  = tid / B_PARTS;         // the B_PARTS threads of one column are neighbours: contiguous src1 reads
     const uint b_part = tid % B_PARTS;         // k range b_part * B_ELEMS .. + B_ELEMS - 1
     const bool b_ok   = col0 + b_col < n;
     const uint b_base = b_batch + (col0 + b_col) * stride_11;
 
+#if defined(BT_PRENORM)
+    // the scale (and mean) of the thread's staging column: every group reads its columns once (twice) more than the plain product does
+    float col_mean = 0.0f;
+#if defined(BT_CENTER)
+    float su = 0.0f;
+    if (b_ok && b_col < TILE_N) {
+        for (uint km = b_part * B_ELEMS; km < k; km += 32) {
+            [unroll] for (uint m4 = 0; m4 < B_ELEMS / 4; m4++) {
+                su += dot(asfloat(src1.Load4((b_base + km + 4 * m4) * 4)), float4(1.0f, 1.0f, 1.0f, 1.0f));
+            }
+        }
+    }
+    if (b_col < TILE_N) {
+        Bsq[b_part][b_col] = su;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint mp = 0; mp < B_PARTS; mp++) {
+        col_mean += Bsq[mp][b_col % TILE_N];
+    }
+    col_mean /= (float) k;
+    GroupMemoryBarrierWithGroupSync();   // every thread has read the sums before the squares replace them
+#endif
+    float sq = 0.0f;
+    if (b_ok && b_col < TILE_N) {
+        for (uint ks = b_part * B_ELEMS; ks < k; ks += 32) {
+            [unroll] for (uint s4 = 0; s4 < B_ELEMS / 4; s4++) {
+                const float4 sv = asfloat(src1.Load4((b_base + ks + 4 * s4) * 4)) - col_mean;
+                sq += dot(sv, sv);
+            }
+        }
+    }
+    if (b_col < TILE_N) {
+        Bsq[b_part][b_col] = sq;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float sq_sum = 0.0f;
+    [unroll] for (uint sp = 0; sp < B_PARTS; sp++) {
+        sq_sum += Bsq[sp][b_col % TILE_N];
+    }
+    const float col_scale = 1.0f / sqrt(sq_sum / (float) k + norm_eps);
+#endif
+
+#if defined(BT_LINALG)
+#if defined(LA_EMU)
+    const uint la_w = tid / LA_WS, la_lane = tid % LA_WS;
+    float la_acc[LA_M * LA_N / LA_WS];
+    for (uint la0 = 0; la0 < LA_M * LA_N / LA_WS; la0++) {
+        la_acc[la0] = 0.0f;
+    }
+#else
+    const uint la_w = GetGroupWaveIndex();
+    LA_MC la_acc = LA_MC::Splat(0.0f);
+#endif
+    const uint la_r = (la_w % (TILE_M / LA_M)) * LA_M;   // the wave's first row and column in the tile
+    const uint la_c = (la_w / (TILE_M / LA_M)) * LA_N;
+#else
     float acc[REG_M][REG_N];
     [unroll] for (uint im = 0; im < REG_M; im++) {
         [unroll] for (uint jn = 0; jn < REG_N; jn++) {
             acc[im][jn] = 0.0f;
         }
     }
+#endif
 
+#if defined(SRC0_Q6_K)
+    // exp1461 (DX12 port of DX11 exp1459): Q6_K: d once per super-block; qh once per half (4 sub-blocks share it, 2 bits each); the ql words of
+    // sub-blocks t = 0 and 1 of a half are kept for t = 2 and 3 (their high nibbles)
+    uint  q6k_blk = 0xFFFFFFFFu;
+    float q6k_d = 0.0f;
+    uint  q6k_l0[A_ELEMS / 4], q6k_l1[A_ELEMS / 4], q6k_h[A_ELEMS / 4];
+    [unroll] for (uint q6k_j = 0; q6k_j < A_ELEMS / 4; q6k_j++) {
+        q6k_l0[q6k_j] = 0u;
+        q6k_l1[q6k_j] = 0u;
+        q6k_h[q6k_j]  = 0u;
+    }
+#endif
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    // exp1461 (DX12 port of DX11 exp1458; idea from ds4 QWEN38_Q4_REGISTER_REUSE): the super-block header is loaded once per 256 weights (every 8th k step),
+    // and the nibble words of an even sub-block are kept for the odd one (same bytes, high nibbles). Same arithmetic, same bits.
+    uint  q4k_blk = 0xFFFFFFFFu;
+    float q4k_d = 0.0f, q4k_dmin = 0.0f;
+    uint  q4k_sc0 = 0u, q4k_sc1 = 0u, q4k_sc2 = 0u;
+    uint  q4k_q[A_ELEMS / 4];
+    [unroll] for (uint q4k_j = 0; q4k_j < A_ELEMS / 4; q4k_j++) {
+        q4k_q[q4k_j] = 0u;
+    }
+#endif
+#if defined(SRC0_Q5_K)
+    // exp1606: the 32 bytes qh hold bit 4 of all 256 weights (bit s of byte l = sub-block s, value l): loaded with the header
+    uint  q5k_h[A_ELEMS / 4];
+    [unroll] for (uint q5k_j = 0; q5k_j < A_ELEMS / 4; q5k_j++) {
+        q5k_h[q5k_j] = 0u;
+    }
+#endif
+#if defined(SRC0_Q3_K)
+    // exp1617: Q3_K: scales, d and the 32 bytes hm (bit s of byte l = high bit of value l of sub-block s) once per super-block,
+    // the 2-bit words once per half (4 sub-blocks share them)
+    uint  q3k_blk = 0xFFFFFFFFu;
+    float q3k_d = 0.0f;
+    uint  q3k_sc0 = 0u, q3k_sc1 = 0u, q3k_sc2 = 0u;
+    uint  q3k_h[A_ELEMS / 4], q3k_q[A_ELEMS / 4];
+    [unroll] for (uint q3k_j = 0; q3k_j < A_ELEMS / 4; q3k_j++) {
+        q3k_h[q3k_j] = 0u;
+        q3k_q[q3k_j] = 0u;
+    }
+#endif
     for (uint kt = 0; kt < k; kt += TILE_K) {
         if (a_part < A_SPLIT) {
         float vals[A_ELEMS];
@@ -600,19 +837,37 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
 #endif
 #endif
-#elif defined(SRC0_Q4_K)
+#elif defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
             // exp832: elements e0 .. e0 + A_ELEMS - 1 of sub-block s (layout: load_a_row of the 64 x 32 kernel below)
+            // exp1606: Q5_K = the same header, then 32 bytes qh, then the nibbles
+#if defined(SRC0_Q5_K)
+#define Q45_BLOCK 176
+#define Q45_QS    48
+#else
+#define Q45_BLOCK 144
+#define Q45_QS    16
+#endif
             const uint blk  = kt / 256;
             const uint s    = (kt % 256) / 32;
-            const uint base = (a_batch + a_r * stride_01 + blk) * 144;
-            uint w;
-            LOAD_U32_UNALIGNED(src0, base, w);
-            const float d    = f16tof32(w & 0xFFFFu);
-            const float dmin = f16tof32(w >> 16);
-            uint sc0, sc1, sc2;
-            LOAD_U32_UNALIGNED(src0, base + 4, sc0);
-            LOAD_U32_UNALIGNED(src0, base + 8, sc1);
-            LOAD_U32_UNALIGNED(src0, base + 12, sc2);
+            const uint base = (a_batch + a_r * stride_01 + blk) * Q45_BLOCK;
+            if (!BT_REUSE || blk != q4k_blk) {   // uniform: every thread is at the same kt
+                uint w;
+                LOAD_U32_UNALIGNED(src0, base, w);
+                q4k_d    = f16tof32(w & 0xFFFFu);
+                q4k_dmin = f16tof32(w >> 16);
+                LOAD_U32_UNALIGNED(src0, base + 4, q4k_sc0);
+                LOAD_U32_UNALIGNED(src0, base + 8, q4k_sc1);
+                LOAD_U32_UNALIGNED(src0, base + 12, q4k_sc2);
+#if defined(SRC0_Q5_K)
+                [unroll] for (uint jh = 0; jh < A_ELEMS / 4; jh++) {
+                    LOAD_U32_UNALIGNED(src0, base + 16 + a_part * A_ELEMS + 4 * jh, q5k_h[jh]);
+                }
+#endif
+                q4k_blk = blk;
+            }
+            const float d    = q4k_d;
+            const float dmin = q4k_dmin;
+            const uint sc0 = q4k_sc0, sc1 = q4k_sc1, sc2 = q4k_sc2;
             uint sc, mn;
             if (s < 4) {
                 sc = byte_of(sc0, s) & 63u;
@@ -624,12 +879,53 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const float dl    = d * (float) sc;
             const float ml    = dmin * (float) mn;
             const uint  shift = (s & 1u) * 4u;
-            const uint  qbase = base + 16 + 32 * (s / 2) + a_part * A_ELEMS;
+            const uint  qbase = base + Q45_QS + 32 * (s / 2) + a_part * A_ELEMS;
+            if (!BT_REUSE || (s & 1u) == 0u) {   // even sub-block: load the words; the odd one reuses them
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q4k_q[j]);
+                }
+            }
             [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
-                uint q;
-                LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q);
+                const uint q = q4k_q[j];
                 [unroll] for (uint b = 0; b < 4; b++) {
+#if defined(SRC0_Q5_K)
+                    vals[j * 4 + b] = dl * (float) (((byte_of(q, b) >> shift) & 0xFu) | (((byte_of(q5k_h[j], b) >> s) & 1u) << 4)) - ml;
+#else
                     vals[j * 4 + b] = dl * (float) ((byte_of(q, b) >> shift) & 0xFu) - ml;
+#endif
+                }
+            }
+#elif defined(SRC0_Q3_K)
+            // exp1617: 110 bytes: 32 hm, 64 2-bit values, 12 bytes of 6-bit scales (one per 16 values), f16 d (layout: dequant_row.hlsli)
+            const uint blk  = kt / 256;
+            const uint s    = (kt % 256) / 32;
+            const uint e0   = a_part * A_ELEMS;
+            const uint base = (a_batch + a_r * stride_01 + blk) * 110;
+            if (!BT_REUSE || blk != q3k_blk) {   // uniform: every thread is at the same kt
+                uint dbits;
+                LOAD_U16_UNALIGNED(src0, base + 108, dbits);
+                q3k_d = f16tof32(dbits);
+                LOAD_U32_UNALIGNED(src0, base + 96, q3k_sc0);
+                LOAD_U32_UNALIGNED(src0, base + 100, q3k_sc1);
+                LOAD_U32_UNALIGNED(src0, base + 104, q3k_sc2);
+                [unroll] for (uint jh = 0; jh < A_ELEMS / 4; jh++) {
+                    LOAD_U32_UNALIGNED(src0, base + e0 + 4 * jh, q3k_h[jh]);
+                }
+                q3k_blk = blk;
+            }
+            if (!BT_REUSE || s % 4 == 0u) {
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, base + 32 + 32 * (s / 4) + e0 + 4 * j, q3k_q[j]);
+                }
+            }
+            const float dl0 = q3k_d * (float) q3k_scale(2 * s, q3k_sc0, q3k_sc1, q3k_sc2);
+            const float dl1 = q3k_d * (float) q3k_scale(2 * s + 1, q3k_sc0, q3k_sc1, q3k_sc2);
+            const uint  shift = 2u * (s % 4);
+            [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                const float dl = (e0 + 4 * j < 16) ? dl0 : dl1;
+                [unroll] for (uint b = 0; b < 4; b++) {
+                    const int q = (int) (((byte_of(q3k_q[j], b) >> shift) & 3u) | (((byte_of(q3k_h[j], b) >> s) & 1u) << 2)) - 4;
+                    vals[j * 4 + b] = dl * (float) q;
                 }
             }
 #elif defined(SRC0_Q6_K)
@@ -640,9 +936,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const uint t    = s % 4;
             const uint e0   = a_part * A_ELEMS;
             const uint base = (a_batch + a_r * stride_01 + blk) * 210;
-            uint dbits;
-            LOAD_U16_UNALIGNED(src0, base + 208, dbits);
-            const float d = f16tof32(dbits);
+            if (!BT_REUSE || blk != q6k_blk) {   // uniform: every thread is at the same kt
+                uint dbits;
+                LOAD_U16_UNALIGNED(src0, base + 208, dbits);
+                q6k_d   = f16tof32(dbits);
+                q6k_blk = blk;
+            }
+            const float d = q6k_d;
             const uint  ql_base = base + 64 * h + 32 * (t & 1u) + e0;
             const uint  qh_base = base + 128 + 32 * h + e0;
             const uint  lshift  = (t >> 1) * 4u;
@@ -651,10 +951,23 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             LOAD_U32_UNALIGNED(src0, base + 192 + 8 * h + 2 * t, scw);
             const float d0 = d * (float) sbyte_of(scw, 0);
             const float d1 = d * (float) sbyte_of(scw, 1);
+            if (!BT_REUSE || t == 0u) {   // first sub-block of a half: its qh bytes serve all 4
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, qh_base + 4 * j, q6k_h[j]);
+                }
+            }
+            if (t == 0u || (!BT_REUSE && t == 2u)) {
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, ql_base + 4 * j, q6k_l0[j]);
+                }
+            } else if (t == 1u || (!BT_REUSE && t == 3u)) {
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, ql_base + 4 * j, q6k_l1[j]);
+                }
+            }
             [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
-                uint ql, qh;
-                LOAD_U32_UNALIGNED(src0, ql_base + 4 * j, ql);
-                LOAD_U32_UNALIGNED(src0, qh_base + 4 * j, qh);
+                const uint ql = (t & 1u) ? q6k_l1[j] : q6k_l0[j];
+                const uint qh = q6k_h[j];
                 const float dsc = (e0 + 4 * j < 16) ? d0 : d1;
                 [unroll] for (uint b = 0; b < 4; b++) {
                     const int q = (int) (((byte_of(ql, b) >> lshift) & 0xFu) | (((byte_of(qh, b) >> hshift) & 3u) << 4)) - 32;
@@ -663,12 +976,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
 #elif defined(SRC0_IQ3_XXS) || defined(SRC0_IQ3_S)
             // exp882: grid pair l = a_part of sub-block s (elements 8 l .. 8 l + 7), layouts as in dequant_row.hlsli
-#if A_ELEMS != 8
-#error "exp882 IQ3 big-tile loader needs A_ELEMS 8"
-#endif
             const uint blk = kt / 256;
             const uint s   = (kt % 256) / 32;
-            const uint l   = a_part;
+            [unroll] for (uint gl = 0; gl < A_ELEMS / 8; gl++) {   // exp1565: groups of 8 weights of this thread
+            const uint l   = a_part * (A_ELEMS / 8) + gl;
 #if defined(SRC0_IQ3_XXS)
             const uint base = (a_batch + a_r * stride_01 + blk) * 98;
             uint dbits, aux, q;
@@ -693,17 +1004,16 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const uint  g2 = IQ3S_GRID[((q >> 8) & 0xFFu) | (((qh >> (2u * l + 1u)) & 1u) << 8)];
 #endif
             [unroll] for (uint b = 0; b < 4; b++) {
-                vals[b]     = db * BT_IQ_SV(g1, b, sg, b);
-                vals[4 + b] = db * BT_IQ_SV(g2, b, sg, 4 + b);
+                vals[8 * gl + b]     = db * BT_IQ_SV(g1, b, sg, b);
+                vals[8 * gl + 4 + b] = db * BT_IQ_SV(g2, b, sg, 4 + b);
+            }
             }
 #elif defined(SRC0_IQ2_XXS) || defined(SRC0_IQ2_XS) || defined(SRC0_IQ2_S)
             // exp897: group l = a_part (elements 8 l .. 8 l + 7) of sub-block s, layouts as in dequant_row.hlsli (exp844)
-#if A_ELEMS != 8
-#error "exp897 IQ2 big-tile loader needs A_ELEMS 8"
-#endif
             const uint blk = kt / 256;
             const uint s   = (kt % 256) / 32;
-            const uint l   = a_part;
+            [unroll] for (uint gl = 0; gl < A_ELEMS / 8; gl++) {   // exp1565: groups of 8 weights of this thread
+            const uint l   = a_part * (A_ELEMS / 8) + gl;
 #if defined(SRC0_IQ2_S)
             const uint base = (a_batch + a_r * stride_01 + blk) * 82;
             uint dbits, sc, qh, qw, sgw;
@@ -742,8 +1052,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const uint  g2 = IQ2XS_GRID_HI[gi];
 #endif
             [unroll] for (uint b = 0; b < 4; b++) {
-                vals[b]     = db * BT_IQ_SV(g1, b, sg, b);
-                vals[4 + b] = db * BT_IQ_SV(g2, b, sg, 4 + b);
+                vals[8 * gl + b]     = db * BT_IQ_SV(g1, b, sg, b);
+                vals[8 * gl + 4 + b] = db * BT_IQ_SV(g2, b, sg, 4 + b);
+            }
             }
 #elif defined(SRC0_Q2_K)
             // exp897: elements e0 .. e0 + A_ELEMS - 1 of sub-block s (layout as in dequant_row.hlsli): scale/min byte 2s for e < 16,
@@ -771,9 +1082,6 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
 #elif defined(SRC0_IQ4_XS)
             // exp882: elements e0 .. e0 + 7 of sub-block s: low nibbles of bytes 0..15 are elements 0..15, high nibbles 16..31
-#if A_ELEMS != 8
-#error "exp882 IQ4_XS big-tile loader needs A_ELEMS 8"
-#endif
             const uint  blk  = kt / 256;
             const uint  s    = (kt % 256) / 32;
             const uint  base = (a_batch + a_r * stride_01 + blk) * 136;
@@ -781,13 +1089,28 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const float d    = f16tof32(hd.x & 0xFFFFu);
             const uint  ls   = ((byte_of(hd.y, s / 2) >> (4 * (s % 2))) & 0xFu) | ((((hd.x >> 16) >> (2 * s)) & 3u) << 4);
             const float dl   = d * ((float) ls - 32.0f);
-            const uint  e0   = a_part * 8;
+            [unroll] for (uint gl = 0; gl < A_ELEMS / 8; gl++) {   // exp1565
+            const uint  e0   = (a_part * (A_ELEMS / 8) + gl) * 8;
             const bool  high = e0 >= 16;
             [unroll] for (uint j = 0; j < 2; j++) {
                 const uint q = src0.Load(base + 8 + 16 * s + (e0 % 16) + 4 * j);
                 [unroll] for (uint b = 0; b < 4; b++) {
                     const uint byte = byte_of(q, b);
-                    vals[j * 4 + b] = dl * BT_KV_IQ4NL[high ? (byte >> 4) : (byte & 0xFu)];
+                    vals[8 * gl + j * 4 + b] = dl * BT_KV_IQ4NL[high ? (byte >> 4) : (byte & 0xFu)];
+                }
+            }
+            }
+#elif defined(SRC0_F32)
+            // exp1560: F32 weights (attention scores of vision towers), any k: elements past k are zero
+            const uint e0 = a_part * A_ELEMS;
+            [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                const float4 w = asfloat(src0.Load4((a_batch + a_r * stride_01 + kt + e0 + 4 * j) * 4));
+                [unroll] for (uint b = 0; b < 4; b++) {
+#if defined(K_TAIL)
+                    vals[j * 4 + b] = kt + e0 + 4 * j + b < k ? w[b] : 0.0f;
+#else
+                    vals[j * 4 + b] = w[b];
+#endif
                 }
             }
 #elif defined(SRC0_F16)
@@ -828,7 +1151,11 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
                 vals[z] = 0.0f;
             }
         }
-#if HALF_ON
+#if defined(BT_LINALG)
+        [unroll] for (uint kl = 0; kl < A_ELEMS; kl++) {
+            Ala[a_row * TILE_K + a_part * A_ELEMS + kl] = LA_F16(vals[kl]);
+        }
+#elif HALF_ON
         [unroll] for (uint kp = 0; kp < A_ELEMS / 2; kp++) {
             Atile[a_part * (A_ELEMS / 2) + kp][a_row] = f32tof16(vals[2 * kp]) | (f32tof16(vals[2 * kp + 1]) << 16);
         }
@@ -838,14 +1165,38 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         }
 #endif
         }
+#if defined(B_IDLE)
+        if (b_col < TILE_N)
+#endif
+        {
 #if BT_BVEC && !defined(SRC1_F16)
         [unroll] for (uint i4 = 0; i4 < B_ELEMS / 4; i4++) {
             const uint ki0 = b_part * B_ELEMS + 4 * i4;
             float4 bv = float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (b_ok) {
                 bv = asfloat(src1.Load4((b_base + kt + ki0) * 4));
+#if defined(BT_PRENORM)
+                bv = (bv - col_mean) * col_scale * asfloat(norm_w.Load4((offset_norm_w + kt + ki0) * 4));
+#if defined(BT_NORM_B)
+                bv += asfloat(norm_b.Load4((offset_norm_b + kt + ki0) * 4));
+#endif
+#if defined(BT_NORM_B2)
+                bv += asfloat(norm_b2.Load4((offset_norm_b2 + kt + ki0) * 4));
+#endif
+#endif
             }
-#if HALF_ON
+#if defined(K_TAIL)
+            [unroll] for (uint b4 = 0; b4 < 4; b4++) {
+                if (kt + ki0 + b4 >= k) {
+                    bv[b4] = 0.0f;
+                }
+            }
+#endif
+#if defined(BT_LINALG)
+            [unroll] for (uint bl = 0; bl < 4; bl++) {
+                Bla[b_col * TILE_K + ki0 + bl] = LA_F16(bv[bl]);
+            }
+#elif HALF_ON
             Btile[ki0 / 2][b_col] = f32tof16(bv.x) | (f32tof16(bv.y) << 16);
             Btile[ki0 / 2 + 1][b_col] = f32tof16(bv.z) | (f32tof16(bv.w) << 16);
 #else
@@ -861,16 +1212,68 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #if defined(SRC1_F16)
             uint bits;
             LOAD_U16_UNALIGNED(src1, (b_base + kt + ki) * 2, bits);
+#if defined(BT_LINALG)
+            Bla[b_col * TILE_K + ki] = LA_F16(b_ok ? f16tof32(bits) : 0.0f);
+#else
             Btile[ki][b_col] = b_ok ? f16tof32(bits) : 0.0f;
+#endif
+#elif defined(BT_LINALG)
+            Bla[b_col * TILE_K + ki] = LA_F16(b_ok ? LOAD_F32(src1, b_base + kt + ki) : 0.0f);
 #else
             Btile[ki][b_col] = b_ok ? LOAD_F32(src1, b_base + kt + ki) : 0.0f;
 #endif
         }
 #endif
+        }
         GroupMemoryBarrierWithGroupSync();
 
-#if HALF_ON
-        [unroll] for (uint kp = 0; kp < TILE_K / 2; kp++) {
+#if defined(BT_LINALG)
+#if defined(LA_EMU)
+        for (uint la1 = 0; la1 < LA_M * LA_N / LA_WS; la1++) {
+            const uint el = la1 * LA_WS + la_lane, ra = (la_r + el / LA_N) * TILE_K, cb = (la_c + el % LA_N) * TILE_K;
+            for (uint kl = 0; kl < TILE_K; kl++) {
+                la_acc[la1] += Ala[ra + kl] * Bla[cb + kl];
+            }
+        }
+#else
+        const LA_MA la_a = LA_MA::Load(Ala, la_r * TILE_K, TILE_K, dx::linalg::MatrixLayout::RowMajor);
+        const LA_MB la_b = LA_MB::Load(Bla, la_c * TILE_K, TILE_K, dx::linalg::MatrixLayout::ColMajor);
+        la_acc.MultiplyAccumulate(la_a, la_b);
+#endif
+#elif HALF_ON && defined(BT_FP16)
+        // exp1598: the staged halves are multiplied as they are, the 32 products of a block are summed in 16 bit, the blocks in 32 bit
+        float16_t4 acch[REG_N][REG_M / 4];
+        [unroll] for (uint jh = 0; jh < REG_N; jh++) {
+            [unroll] for (uint qh = 0; qh < REG_M / 4; qh++) {
+                acch[jh][qh] = (float16_t4) 0.0f;
+            }
+        }
+        BT_KATTR for (uint kh = 0; kh < TILE_K / 2; kh++) {
+            uint4 ah[REG_M / 4];
+            uint  bh[REG_N];
+            [unroll] for (uint q1 = 0; q1 < REG_M / 4; q1++) {
+                ah[q1] = uint4(Atile[kh][BT_ROW(4 * q1)], Atile[kh][BT_ROW(4 * q1 + 1)], Atile[kh][BT_ROW(4 * q1 + 2)], Atile[kh][BT_ROW(4 * q1 + 3)]);
+            }
+            [unroll] for (uint j1 = 0; j1 < REG_N; j1++) {
+                bh[j1] = Btile[kh][BT_COL(j1)];
+            }
+            [unroll] for (uint hs = 0; hs < 2; hs++) {
+                [unroll] for (uint q2 = 0; q2 < REG_M / 4; q2++) {
+                    const float16_t4 av = asfloat16((uint16_t4) (hs == 0 ? ah[q2] & 0xFFFFu : ah[q2] >> 16));
+                    [unroll] for (uint j2 = 0; j2 < REG_N; j2++) {
+                        const float16_t bv = asfloat16((uint16_t) (hs == 0 ? bh[j2] & 0xFFFFu : bh[j2] >> 16));
+                        acch[j2][q2] = mad(av, bv.xxxx, acch[j2][q2]);
+                    }
+                }
+            }
+        }
+        [unroll] for (uint j3 = 0; j3 < REG_N; j3++) {
+            [unroll] for (uint i3 = 0; i3 < REG_M; i3++) {
+                acc[i3][j3] += (float) acch[j3][i3 / 4][i3 % 4];
+            }
+        }
+#elif HALF_ON
+        BT_KATTR for (uint kp = 0; kp < TILE_K / 2; kp++) {
             uint a2[REG_M], b2[REG_N];
             [unroll] for (uint im2 = 0; im2 < REG_M; im2++) {
                 a2[im2] = Atile[kp][BT_ROW(im2)];
@@ -894,7 +1297,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
         }
 #else
-        [unroll] for (uint kk = 0; kk < TILE_K; kk++) {
+        BT_KATTR for (uint kk = 0; kk < TILE_K; kk++) {
             float a[REG_M], b[REG_N];
             [unroll] for (uint im2 = 0; im2 < REG_M; im2++) {
                 a[im2] = Atile[kk][BT_ROW(im2)];
@@ -912,7 +1315,69 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
+#if defined(BT_SWIGLU) || defined(BT_GEGLU)
+    const uint mo = m / 2;   // rows of the result
+    const uint glu_base = offset_dst + batch * (mo * n);
+    [unroll] for (uint jg = 0; jg < REG_N; jg++) {
+        const uint c = col0 + BT_COL(jg);
+        [unroll] for (uint ig = 0; ig < REG_M / 2; ig++) {
+            const uint r = row0 / 2 + BT_PAIR(BT_ROW(ig));
+            if (c < n && r < mo) {
+                const float a = acc[ig][jg], b = acc[ig + REG_M / 2][jg];
+#if defined(BT_SWIGLU)
+                STORE_F32(dst, glu_base + c * mo + r, a / (1.0f + exp(-a)) * b);
+#else
+                const float val = 0.79788456080286535587989211986876f * a * (1.0f + 0.044715f * a * a);
+                STORE_F32(dst, glu_base + c * mo + r, 0.5f * a * (2.0f - 2.0f / (exp(2.0f * val) + 1.0f)) * b);
+#endif
+            }
+        }
+    }
+#elif defined(BT_ROPE)
+    [unroll] for (uint jr = 0; jr < REG_N; jr++) {
+        const uint c = col0 + BT_COL(jr);
+        if (c >= n) {
+            continue;
+        }
+        const float pos = (float) LOAD_I32(rope_pos, offset_pos + c);
+        [unroll] for (uint ir = 0; ir < REG_M / 2; ir++) {
+            const uint p = BT_PAIR(BT_ROW(ir));
+            const uint r = row0 + p / BT_ROPE * (2 * BT_ROPE) + p % BT_ROPE;
+            if (r < m) {   // m is a multiple of the head size
+                float2 v = float2(acc[ir][jr], acc[ir + REG_M / 2][jr]);
+                if (r < rope_m) {
+                    const float theta = pos * pow(theta_scale, (float) (p % BT_ROPE));
+                    const float2 t    = float2(cos(theta), sin(theta));
+                    v = float2(v.x * t.x - v.y * t.y, v.x * t.y + v.y * t.x);
+                }
+                STORE_F32(dst, offset_dst + c * m + r, v.x);
+                STORE_F32(dst, offset_dst + c * m + r + BT_ROPE, v.y);
+            }
+        }
+    }
+#else
     const uint dst_base = offset_dst + dst3_idx * (m * n * ne2) + dst2_idx * (m * n);
+#if defined(BT_LINALG)
+#if defined(LA_EMU)
+    const uint la_len = LA_M * LA_N / LA_WS;
+#else
+    const uint la_len = la_acc.Length();
+#endif
+    for (uint la2 = 0; la2 < la_len; la2++) {
+#if defined(LA_EMU)
+        const uint  el2   = la2 * LA_WS + la_lane;
+        const uint2 la_rc = uint2(el2 / LA_N, el2 % LA_N);
+        const float la_v  = la_acc[la2];
+#else
+        const uint2 la_rc = la_acc.GetCoordinate(la2);
+        const float la_v  = (float) la_acc.Get(la2);
+#endif
+        const uint c = col0 + la_c + la_rc.y;
+        [unroll] for (uint once = 0; once < 1; once++) {
+            const uint r = row0 + la_r + la_rc.x;
+            if (la_rc.x < LA_M && la_rc.y < LA_N && r < m && c < n) {   // indices without a value have the coordinate 0xFFFFFFFF
+                float v = la_v;
+#else
     [unroll] for (uint jn4 = 0; jn4 < REG_N; jn4++) {
         const uint c = col0 + BT_COL(jn4);
         if (c >= n) {
@@ -921,10 +1386,19 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         [unroll] for (uint im4 = 0; im4 < REG_M; im4++) {
             const uint r = row0 + BT_ROW(im4);
             if (r < m) {
-                STORE_F32(dst, dst_base + c * m + r, acc[im4][jn4]);
+                float v = acc[im4][jn4];
+#endif
+#if defined(BT_BIAS)
+                v += LOAD_F32(add_bias, offset_bias + r);
+#endif
+#if defined(BT_RES)
+                v += LOAD_F32(add_res, offset_res + dst_base - offset_dst + c * m + r);
+#endif
+                STORE_F32(dst, dst_base + c * m + r, bt_act(v));
             }
         }
     }
+#endif
 }
 #endif   // BT_DP4A
 #else

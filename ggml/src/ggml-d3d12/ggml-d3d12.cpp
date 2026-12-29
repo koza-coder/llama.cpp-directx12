@@ -10,8 +10,10 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
+#include "ggml-d3d12-reorder.hpp"
 
 #include "ggml-d3d12-shaders.hpp"
+#include "ggml-d3d12-matrix.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,6 +30,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -194,6 +197,7 @@ struct d3d12_caps {
     uint32_t         wave_min     = 0;
     uint32_t         wave_max     = 0;
     bool             uma          = false;
+    bool             matrix       = false;   // exp1626: 64 x 32 x 32 F16 products to F32 in waves of 64 on the matrix units
 };
 
 struct d3d12_pipeline {
@@ -266,6 +270,17 @@ struct d3d12_device_ctx {
     size_t                             spec_off    = 0;
     size_t                             spec_size   = 0;
     bool                               spec_valid  = false;
+    bool                               tail_ready  = false;       // tail_reads is set for this submit
+    // exp1628: with several backends (experts on the CPU) the host reads other places after every graph. graph_reads: what it read after
+    // the graph with this key; readback_buf holds copies of these places from the end of the graph to the next write
+    struct host_read {
+        ID3D12Resource * res;
+        size_t           off, size, dst;   // dst = place in readback_buf
+        bool             used;
+    };
+    std::unordered_map<uint64_t, std::vector<host_read>> graph_reads;
+    std::vector<host_read>             tail_reads;                // copies in readback_buf, valid while spec_valid
+    uint64_t                           graph_key   = 0;           // the last computed graph, 0 = none
     uint64_t                           n_tail      = 0;           // tail copies made
     uint64_t                           n_tail_hit  = 0;           // get_tensor calls served from one
     com_ptr<ID3D12Resource> readback_buf;
@@ -324,6 +339,13 @@ struct d3d12_device_ctx {
     // them to turn that count into a shader name. Off by default: breadcrumbs cost per dispatch.
     bool                     dred = false;
     std::vector<std::string> dispatch_names;
+    // exp1574: GATED_DELTA_NET nodes of this graph that take their inputs before the small steps, and the nodes left out for it
+    struct gdn_raw { ggml_tensor * q; ggml_tensor * k; ggml_tensor * alpha; ggml_tensor * a; ggml_tensor * b; float eps_q, post_q, eps_k, post_k; ggml_tensor * dt; };
+    // exp1595: SSM_CONV nodes that take the state and the new word before the CONCAT and write the new state themselves
+    struct conv_raw { ggml_tensor * state; ggml_tensor * x; ggml_tensor * cpy; bool in_place; };
+    std::unordered_map<const ggml_tensor *, conv_raw> conv_plan;
+    std::unordered_map<const ggml_tensor *, gdn_raw> gdn_plan;
+    std::unordered_map<const ggml_tensor *, bool>    gdn_skip;
     bool     no_fuse          = false; // GGML_D3D12_NO_FUSE: encode every node on its own, for bisecting
     uint32_t mm_tpr_max       = D3D12_WG_SIZE; // GGML_D3D12_MM_TPR: cap on matvec threads per row (1 = no reduction tree)
     uint32_t mm_tpr_iq        = 0;             // exp867: lower cap for IQ types (0 = mm_tpr_max)
@@ -333,6 +355,9 @@ struct d3d12_device_ctx {
     uint32_t tiled_type_cols[GGML_TYPE_COUNT] = {}; // exp368: dense tiled gate per weight type (device x type table in the device init); 0 = tiled_min_cols
     com_ptr<ID3D12Resource> mmid_scratch;          // expert lists for the tiled mul_mat_id, see mul_mat_id_prep.hlsl
     size_t                  mmid_scratch_size = 0;
+    com_ptr<ID3D12Resource> tickets;               // exp1577: one counter per running product with a norm behind it, always back to 0
+    uint32_t                next_ticket = 0;
+    com_ptr<ID3D12Resource> head_scratch;          // lists of mul_mat_head.hlsl
     com_ptr<ID3D12Resource> topk_scratch;          // full sorted index rows of a long TOP_K, see ggml_d3d12_argsort
     size_t                  topk_scratch_size = 0;
     std::string disable_ops;           // GGML_D3D12_DISABLE_OPS: comma separated op names sent to the CPU
@@ -555,7 +580,12 @@ static uint64_t ggml_d3d12_tail_copy(d3d12_device_ctx & dev) {
         ggml_d3d12_check(dev.tail_alloc->Reset(), "ID3D12CommandAllocator::Reset (tail)");
         ggml_d3d12_check(dev.tail_list->Reset(dev.tail_alloc.get(), nullptr), "ID3D12GraphicsCommandList::Reset (tail)");
     }
-    dev.tail_list->CopyBufferRegion(dev.readback_buf.get(), 0, dev.tail_res, dev.tail_off, dev.tail_size);
+    if (dev.tail_res != nullptr) {
+        dev.tail_list->CopyBufferRegion(dev.readback_buf.get(), 0, dev.tail_res, dev.tail_off, dev.tail_size);
+    }
+    for (const auto & r : dev.tail_reads) {
+        dev.tail_list->CopyBufferRegion(dev.readback_buf.get(), r.dst, r.res, r.off, r.size);
+    }
     ggml_d3d12_check(dev.tail_list->Close(), "ID3D12GraphicsCommandList::Close (tail)");
     ID3D12CommandList * lists[] = { dev.tail_list.get() };
     dev.queue->ExecuteCommandLists(1, lists);
@@ -566,6 +596,7 @@ static uint64_t ggml_d3d12_tail_copy(d3d12_device_ctx & dev) {
     dev.spec_size  = dev.tail_size;
     dev.spec_valid = true;
     dev.tail_res   = nullptr;
+    dev.tail_ready = false;
     dev.n_tail++;
     return v;
 }
@@ -582,7 +613,7 @@ static void ggml_d3d12_submit_and_wait(d3d12_device_ctx & dev) {
     dev.queue->ExecuteCommandLists(1, lists);
     uint64_t v = ++dev.fence_value;
     ggml_d3d12_check(dev.queue->Signal(dev.fence.get(), v), "ID3D12CommandQueue::Signal");
-    if (dev.tail_res != nullptr) {
+    if (dev.tail_res != nullptr || dev.tail_ready) {
         v = ggml_d3d12_tail_copy(dev);   // exp411: the one wait below covers the graph list and its tail copy
     }
     const double t0 = ggml_d3d12_time_us();
@@ -658,6 +689,54 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
     dev.recording          = false;
     dev.dispatches_in_list = 0;
 }
+
+/* Speed switches: default on Moore Threads cards and, where a second list has the name, on Intel (0 = off, other cards always 0);
+   GGML_D3D12_<NAME> in the environment wins. BT_SHAPE and BT_KLOOP 2 = only for the weight types of ggml_d3d12_wide_tile_type */
+
+#define GGML_D3D12_MTT_FUSE_BIAS        1
+#define GGML_D3D12_MTT_FUSE_LN          1
+#define GGML_D3D12_MTT_FUSE_GLU         1
+#define GGML_D3D12_MTT_FUSE_PRENORM     0
+#define GGML_D3D12_MTT_FUSE_POSTACT     0
+#define GGML_D3D12_MTT_FUSE_ROPE        1
+#define GGML_D3D12_MTT_FUSE_ACT         1
+#define GGML_D3D12_MTT_FUSE_NORM        0
+#define GGML_D3D12_MTT_FUSE_GDN         2
+#define GGML_D3D12_MTT_FUSE_CONV        1
+#define GGML_D3D12_MTT_FA_ONE           1
+#define GGML_D3D12_MTT_HOIST            1
+#define GGML_D3D12_MTT_MV_SPLIT_NC      0
+#define GGML_D3D12_MTT_MV_SPLIT_NOSH    0
+#define GGML_D3D12_MTT_MMID_FAST        0
+#define GGML_D3D12_MTT_IQ_NOSH          0
+#define GGML_D3D12_MTT_BT_SHAPE         2
+#define GGML_D3D12_MTT_BT_KLOOP         2
+#define GGML_D3D12_MTT_BT_REUSE         1
+#define GGML_D3D12_MTT_BT_MT_SHAPE      0
+#define GGML_D3D12_MTT_BT_FP16          1
+#define GGML_D3D12_MTT_BT_F32           0
+#define GGML_D3D12_MTT_BT_Q5K           1
+#define GGML_D3D12_MTT_BT_Q3K           1
+#define GGML_D3D12_DP4A_BT_Q3K          0   // exp1618: AMD, not tested on such a GPU yet; Intel always 1
+#define GGML_D3D12_MTT_MV_SPLIT_Q8      1
+#define GGML_D3D12_MTT_TAIL_ALL         1
+
+#define GGML_D3D12_INTEL_FUSE_BIAS      1
+#define GGML_D3D12_INTEL_FUSE_LN        1
+#define GGML_D3D12_INTEL_FUSE_GLU       1
+#define GGML_D3D12_INTEL_FUSE_ROPE      1
+#define GGML_D3D12_INTEL_FA_ONE         1
+#define GGML_D3D12_INTEL_BT_FP16        1
+#define GGML_D3D12_INTEL_TAIL_ALL       1
+
+static int ggml_d3d12_switch(const d3d12_device_ctx & dev, const char * env, int mtt, int intel = 0) {
+    return env ? atoi(env) : dev.vendor_id == 0x1ED5 ? mtt : dev.vendor_id == 0x8086 ? intel : 0;
+}
+// exp1655, exp1657: MTT S80, weight types that read prompts faster with the 128 x 64 tile
+static bool ggml_d3d12_wide_tile_type(ggml_type t) {
+    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ2_XXS;
+}
+static bool ggml_d3d12_split_type(d3d12_device_ctx & dev, ggml_type t);
 
 /* Shader compilation */
 
@@ -1086,6 +1165,38 @@ static d3d12_pipeline & ggml_d3d12_get_pipeline(d3d12_device_ctx &              
     return dev.pipelines.emplace(key, std::move(pipeline)).first->second;
 }
 
+// exp1626: the precompiled product kernel for the matrix units (ggml-d3d12-matrix.hpp), null if there is none or the driver refuses it
+static d3d12_pipeline * ggml_d3d12_get_matrix_pipeline(d3d12_device_ctx & dev, ggml_type type, bool src1_f16) {
+    if (!dev.caps.matrix) {
+        return nullptr;
+    }
+    for (const auto & k : d3d12_matrix_kernels) {
+        if (k.type != type || (k.src1_f16 != 0) != src1_f16) {
+            continue;
+        }
+        const std::string key = std::string("mul_mat_matrix ") + ggml_type_name(type) + (src1_f16 ? " f16" : " f32");
+        std::lock_guard<std::mutex> lock(dev.pipelines_mutex);
+        auto it = dev.pipelines.find(key);
+        if (it == dev.pipelines.end()) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+            desc.pRootSignature     = dev.root_sig.get();
+            desc.CS.pShaderBytecode = k.code;
+            desc.CS.BytecodeLength  = k.size;
+            d3d12_pipeline p;
+            p.name = key;
+            const HRESULT hr = dev.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(p.pso.put()));
+            if (FAILED(hr)) {
+                GGML_LOG_WARN("ggml_d3d12: %s refused by the driver (0x%08lx), matrix units off\n", key.c_str(), (unsigned long) hr);
+                dev.caps.matrix = false;
+                return nullptr;
+            }
+            it = dev.pipelines.emplace(key, std::move(p)).first;
+        }
+        return &it->second;
+    }
+    return nullptr;
+}
+
 // user-mode driver version as a.b.c.d, the number Device Manager shows
 static std::string ggml_d3d12_driver_version(IDXGIAdapter1 * adapter) {
     LARGE_INTEGER v;
@@ -1175,10 +1286,23 @@ static d3d12_binding ggml_d3d12_bind_tensor(const ggml_tensor * t) {
 }
 
 // the whole allocation a tensor lives in: a view can alias any part of its source, so the source is the range
+// every buffer reports the same base address (d3d12_ptr_base): the GPU address of the buffer keeps them apart (exp1591; GGML_D3D12_OLD_RANGES=1: not)
+static void * ggml_backend_d3d12_buffer_get_base(ggml_backend_buffer_t buffer);
 static void ggml_d3d12_tensor_range(const ggml_tensor * t, const char *& lo, const char *& hi) {
+    static const bool old = [] { const char * e = getenv("GGML_D3D12_OLD_RANGES"); return e && atoi(e) != 0; }();
     const ggml_tensor * b = t->view_src ? t->view_src : t;
     lo = (const char *) b->data;
+    if (!old && b->buffer && b->buffer->iface.get_base == ggml_backend_d3d12_buffer_get_base) {
+        lo += ggml_d3d12_tensor_va(b);
+    }
     hi = lo + ggml_nbytes(b);
+}
+
+static bool ggml_d3d12_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * alo; const char * ahi; const char * blo; const char * bhi;
+    ggml_d3d12_tensor_range(a, alo, ahi);
+    ggml_d3d12_tensor_range(b, blo, bhi);
+    return alo < bhi && blo < ahi;
 }
 
 // decides whether the dispatches of nodes[0..n) need a UAV barrier before them: only when they touch memory
@@ -1667,12 +1791,23 @@ static bool ggml_d3d12_mul_mat_vec_type(ggml_type t) {
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
             return true;
         default:
             return false;
+    }
+}
+
+// exp1575: one-column IQ2 / IQ3 products without a shift per weight and sign; GGML_D3D12_IQ_NOSH=1 (compare) or 2 (mad) turns it on
+static void ggml_d3d12_iq_nosh(const d3d12_device_ctx & dev, std::vector<std::string> & defines, ggml_type t) {
+    static const char * mode_var = getenv("GGML_D3D12_IQ_NOSH");
+    const int mode = ggml_d3d12_switch(dev, mode_var, GGML_D3D12_MTT_IQ_NOSH);
+    const bool        iq   = t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+    if ((mode == 1 || mode == 2) && iq && std::count(defines.begin(), defines.end(), std::string("ONE_COL"))) {
+        defines.push_back("IQ_NOSH=" + std::to_string(mode));
     }
 }
 
@@ -1726,6 +1861,8 @@ static bool ggml_d3d12_tiled_type(ggml_type t) {
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
             return true;
@@ -1753,7 +1890,7 @@ static bool ggml_d3d12_use_tiled(const d3d12_device_ctx & dev, ggml_tensor * src
 // exp682: float weights whose K is not a multiple of 32 (K % 4 != 0 by default, every K with GGML_D3D12_TILED_TAIL=2) and enough columns for the tiled kernel
 static bool ggml_d3d12_use_tiled_tail(const d3d12_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1, ggml_tensor * dst) {
     static const char * env = getenv("GGML_D3D12_TILED_TAIL");
-    const int mode = env ? atoi(env) : 1;
+    const int mode = env ? atoi(env) : (dev.vendor_id == 0x1ED5 && GGML_D3D12_MTT_TAIL_ALL) || (dev.vendor_id == 0x8086 && GGML_D3D12_INTEL_TAIL_ALL) ? 2 : 1;
     if (mode == 0 || src0->ne[0] % 32 == 0 || (mode == 1 && src0->ne[0] % 4 == 0)) {
         return false;
     }
@@ -1773,8 +1910,20 @@ static bool ggml_d3d12_src1_prec_allows_q8(const ggml_tensor * dst) {
 }
 
 // dst = src0 * src1 with a TILE_M x TILE_N tile of dst per workgroup; see mul_mat_tiled.hlsl
+// What the F16 big tile does in the same dispatch: in front of the product the norm of its columns (exp1590, exp1592: src1 is then the input
+// of the norm), behind it bias (one value per row) and res (same shape as dst, exp1567), then a GLU over the two halves of its rows (exp1589)
+// or an activation (exp1592). The result goes to out.
+struct d3d12_tile_fuse {
+    ggml_tensor * bias = nullptr, * res = nullptr, * out = nullptr;
+    const char *  act = nullptr;   // shader define of the GLU or the activation
+    ggml_tensor * norm_w = nullptr, * norm_b = nullptr, * norm_b2 = nullptr;
+    bool          center = false;  // NORM instead of RMS_NORM
+    float         norm_eps = 0.0f;
+    ggml_tensor * rope = nullptr;  // exp1597: the ROPE over the rows of the product
+};
 static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1,
-                                     ggml_tensor * dst) {
+                                     ggml_tensor * dst, const d3d12_tile_fuse & fuse = {}) {
+    ggml_tensor * bias = fuse.bias, * res = fuse.res, * out = fuse.out, * norm_w = fuse.norm_w;
     std::string define = "SRC0_";
     define += ggml_type_name(src0->type);
     for (auto & ch : define) {
@@ -1792,14 +1941,19 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
     const bool bt_on = bt_env ? atoi(bt_env) != 0 : GGML_D3D12_BIGTILE != 0;
     // tile shape per vendor: 64x32 4x2 on Moore Threads, 128x64 8x4 elsewhere (GGML_D3D12_BT_SHAPE 0 / 1 forces one)
     static const char * bts_env = getenv("GGML_D3D12_BT_SHAPE");
-    const bool          bt_wide = bts_env ? atoi(bts_env) != 0 : dev.vendor_id != 0x1ED5;
-    const uint32_t      bt_tm   = bt_wide ? 128u : 64u;
+    const int           bt_shape = dev.vendor_id != 0x1ED5 && !bts_env ? 1 : ggml_d3d12_switch(dev, bts_env, GGML_D3D12_MTT_BT_SHAPE);
+    const bool          bt_wide  = bt_shape == 2 ? ggml_d3d12_wide_tile_type(src0->type) : bt_shape != 0;
+    // exp1560: Moore Threads tile with more threads and the same work per thread (test switch), so one staged block of
+    // weights serves more columns: GGML_D3D12_BT_MT_SHAPE 1 = 64 x 64 (512 threads), 2 = 64 x 128 (1024), 3 = 128 x 32 (512)
+    static const char * mts_env = getenv("GGML_D3D12_BT_MT_SHAPE");
+    const int           mts     = !bt_wide ? ggml_d3d12_switch(dev, mts_env, GGML_D3D12_MTT_BT_MT_SHAPE) : 0;
+    const uint32_t      bt_tm   = bt_wide || mts == 3 ? 128u : 64u;
     // exp900: GGML_D3D12_BT_TN 32 / 64 / 128 widens the Moore Threads tile (BT_RN = TN / 16), test switch
     static const int    btn_env = [] { const char * e = getenv("GGML_D3D12_BT_TN"); return e ? atoi(e) : 0; }();
     const uint32_t      mt_tn   = (btn_env == 64 || btn_env == 128) ? (uint32_t) btn_env : 32u;
-    const uint32_t      bt_tn   = bt_wide ? 64u : mt_tn;
+    const uint32_t      bt_tn   = bt_wide ? 64u : mts == 1 ? 64u : mts == 2 ? 128u : mt_tn;
     const uint32_t      bt_rm   = bt_wide ? 8u : 4u;
-    const uint32_t      bt_rn   = bt_wide ? 4u : mt_tn / 16u;
+    const uint32_t      bt_rn   = bt_wide ? 4u : mts != 0 ? 2u : mt_tn / 16u;
     // exp622: with the DP4a kernel the K-quants Q4_K / Q6_K take the big tile too (it has loaders for them; the fp32 big tile has not)
     bool dp4a_ok = false;
 #ifdef GGML_D3D12_BT_DP4A
@@ -1808,28 +1962,42 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
     // exp832: without DP4a (Moore Threads) Q4_K / Q6_K take the fp32 big tile (GGML_D3D12_BT_KQ 0 / 1 forces it)
     static const char * kq_env = getenv("GGML_D3D12_BT_KQ");
     const bool kq_fp32 = !dp4a_ok && (kq_env ? atoi(kq_env) != 0 : dev.vendor_id == 0x1ED5);
-    // exp882: IQ3_XXS / IQ3_S / IQ4_XS loaders in the fp32 big tile, Moore Threads tile shape only (GGML_D3D12_BT_IQ 0 / 1 forces it)
+    // exp882: IQ3_XXS / IQ3_S / IQ4_XS loaders in the fp32 big tile (GGML_D3D12_BT_IQ 0 / 1 forces it); exp1565: both tile shapes
     static const char * btiq_env = getenv("GGML_D3D12_BT_IQ");
-    const bool iq_fp32 = !dp4a_ok && !bt_wide && (btiq_env ? atoi(btiq_env) != 0 : dev.vendor_id == 0x1ED5);
+    const bool iq_fp32 = !dp4a_ok && (btiq_env ? atoi(btiq_env) != 0 : dev.vendor_id == 0x1ED5);
     // exp897: IQ2_XXS / IQ2_XS / IQ2_S / Q2_K loaders, same tile shape (GGML_D3D12_BT_IQ2 0 / 1 forces them)
     static const char * btiq2_env = getenv("GGML_D3D12_BT_IQ2");
-    const bool iq2_fp32 = !dp4a_ok && !bt_wide && (btiq2_env ? atoi(btiq2_env) != 0 : dev.vendor_id == 0x1ED5);
+    const bool iq2_fp32 = !dp4a_ok && (btiq2_env ? atoi(btiq2_env) != 0 : dev.vendor_id == 0x1ED5);
     // exp895: on Moore Threads the big tile from 16 columns (16..31-token chat prompts: one partly filled tile instead of the old tiled kernel)
     static const char * btmin_env = getenv("GGML_D3D12_BT_MIN");
     const uint32_t bt_min = btmin_env ? (uint32_t) std::max(1, atoi(btmin_env)) : dev.vendor_id == 0x1ED5 ? 16u : bt_tn;
     // exp1103: Q5_K in the DP4a big tile (GGML_D3D12_BT_Q5K=0 turns it off)
     static const char * q5k_env = getenv("GGML_D3D12_BT_Q5K");
     const bool q5k_dp4a = dp4a_ok && bt_wide && (q5k_env ? atoi(q5k_env) != 0 : true);
+    // exp1606: Q5_K in the fp32 big tile too
+    const bool q5k_fp32 = kq_fp32 && ggml_d3d12_switch(dev, q5k_env, GGML_D3D12_MTT_BT_Q5K) != 0;
+    // exp1617: Q3_K in the fp32 big tile
+    static const char * q3k_env = getenv("GGML_D3D12_BT_Q3K");
+    const bool q3k_fp32 = kq_fp32 && ggml_d3d12_switch(dev, q3k_env, GGML_D3D12_MTT_BT_Q3K) != 0;
+    const bool q3k_dp4a = dp4a_ok && bt_wide && (q3k_env ? atoi(q3k_env) : dev.vendor_id == 0x8086 || GGML_D3D12_DP4A_BT_Q3K) != 0;   // exp1618: Iris Xe 341 -> 172 / 212 ms
     // exp1177: F16 weights in the fp32 big tile when k is a multiple of 32 (no K_TAIL there); GGML_D3D12_BT_F16=0 turns it off
     static const char * btf16_env = getenv("GGML_D3D12_BT_F16");
     const bool f16_big = (btf16_env ? atoi(btf16_env) != 0 : true) && src0->type == GGML_TYPE_F16 && src0->ne[0] % 32 == 0;
+    // exp1560: F32 weights in the big tile, any k. GGML_D3D12_BT_F32: 0 = old kernel (default), 1 = full precision,
+    // 2 = tiles packed to f16 (test only). F32 columns only; exp1565: both tile shapes.
+    static const char * btf32_env = getenv("GGML_D3D12_BT_F32");
+    const int  f32_mode = ggml_d3d12_switch(dev, btf32_env, GGML_D3D12_MTT_BT_F32);
+    const bool f32_big  = f32_mode != 0 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
     const bool big = bt_on && (uint32_t) dst->ne[1] >= bt_min &&
-                     (f16_big || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || (q5k_dp4a && src0->type == GGML_TYPE_Q5_K) ||
+                     (f16_big || f32_big || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || ((q5k_dp4a || q5k_fp32) && src0->type == GGML_TYPE_Q5_K) || ((q3k_dp4a || q3k_fp32) && src0->type == GGML_TYPE_Q3_K) ||
                       ((dp4a_ok && bt_wide) || kq_fp32) && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) ||
                       iq_fp32 && (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ4_XS) ||
                       iq2_fp32 && (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S ||
                                    src0->type == GGML_TYPE_Q2_K));
     bool use_dp4a = false;
+    // exp1565: table lookups per weight group: the wide tile stages these types with two threads per row
+    const bool bt_iq = src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ2_XXS ||
+                       src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_Q2_K;
     if (big) {
         defines.push_back("BIG_TILE");
         defines.push_back("BT_TM=" + std::to_string(bt_tm));
@@ -1842,7 +2010,7 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
         defines.push_back("BT_LAYOUT=0");
 #endif
 #ifdef GGML_D3D12_BT_ASPLIT
-        defines.push_back("BT_ASPLIT=" + std::to_string(dev.vendor_id == 0x1ED5 ? GGML_D3D12_BT_ASPLIT_MT : GGML_D3D12_BT_ASPLIT));
+        defines.push_back("BT_ASPLIT=" + std::to_string(bt_wide && bt_iq ? 2 : dev.vendor_id == 0x1ED5 && !bt_wide ? GGML_D3D12_BT_ASPLIT_MT : GGML_D3D12_BT_ASPLIT));
 #endif
 #ifdef GGML_D3D12_BT_AMODE
         defines.push_back("BT_AMODE=" + std::to_string(GGML_D3D12_BT_AMODE));
@@ -1851,7 +2019,7 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
         defines.push_back("BT_BVEC=" + std::to_string(GGML_D3D12_BT_BVEC));
 #endif
 #ifdef GGML_D3D12_BT_HALF
-        defines.push_back("BT_HALF=" + std::to_string(GGML_D3D12_BT_HALF));
+        defines.push_back("BT_HALF=" + std::to_string(f32_big && f32_mode != 2 ? 0 : GGML_D3D12_BT_HALF));
 #endif
 #ifdef GGML_D3D12_BT_DP4A
         use_dp4a = dev.vendor_id != 0x1ED5 && dev.caps.shader_model >= D3D_SHADER_MODEL_6_4 &&
@@ -1863,6 +2031,50 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
 #endif
         }
 #endif
+    }
+    GGML_ASSERT((!bias && !res && !fuse.act && !norm_w && !fuse.rope) || (out && big && !use_dp4a));
+    if (fuse.rope) {
+        defines.push_back("BT_ROPE=" + std::to_string(fuse.rope->ne[0] / 2));
+    }
+    if (norm_w) {
+        defines.push_back("BT_PRENORM");
+        if (fuse.center) {
+            defines.push_back("BT_CENTER");
+        }
+        if (fuse.norm_b) {
+            defines.push_back("BT_NORM_B");
+        }
+        if (fuse.norm_b2) {
+            defines.push_back("BT_NORM_B2");
+        }
+    }
+    if (fuse.act) {
+        defines.push_back(fuse.act);
+    }
+    if (bias) {
+        defines.push_back("BT_BIAS");
+    }
+    if (res) {
+        defines.push_back("BT_RES");
+    }
+    // exp1563 test switches for the fp32 big tile: k loop kept as a loop, Q4_K / Q6_K words kept in registers
+    static const char * bt_kloop_env = getenv("GGML_D3D12_BT_KLOOP");
+    static const char * bt_reuse_env = getenv("GGML_D3D12_BT_REUSE");
+    if (big && !use_dp4a) {
+        const int kloop = ggml_d3d12_switch(dev, bt_kloop_env, GGML_D3D12_MTT_BT_KLOOP);
+        if (kloop == 1 || (kloop == 2 && bt_wide)) {
+            defines.push_back("BT_KLOOP=1");
+        }
+        if (ggml_d3d12_switch(dev, bt_reuse_env, GGML_D3D12_MTT_BT_REUSE) != 0 && (src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K)) {
+            defines.push_back("BT_REUSE=1");
+        }
+    }
+    // exp1598 test switch: the products of the fp32 big tile in real 16 bit (S80: 1.49x the fp32 rate, exp893)
+    static const char * bt_fp16_var = getenv("GGML_D3D12_BT_FP16");
+    const bool bt_fp16 = ggml_d3d12_switch(dev, bt_fp16_var, GGML_D3D12_MTT_BT_FP16, GGML_D3D12_INTEL_BT_FP16) != 0;
+    if (big && !use_dp4a && bt_fp16 && dev.caps.native_16bit && !(f32_big && f32_mode != 2)) {
+        defines.push_back("BT_FP16");
+        defines.push_back("USE_16BIT");
     }
     if (!big && ggml_d3d12_iq_split(dev, src0->type)) {
         defines.push_back("IQ_SPLIT_ON");   // exp848
@@ -1884,12 +2096,26 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
         ggml_d3d12_bind_tensor(src0).elem_offset % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 && src0->nb[3] % 4 == 0) {
         defines.push_back("F16_AL");
     }
-    d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "mul_mat_tiled", hlsl_mul_mat_tiled, defines,
+    // exp1626: the same 128 x 64 tile on the matrix units
+    const bool plain = !bias && !res && !fuse.act && !norm_w && !fuse.rope;
+    const bool matrix_ok = big && bt_wide && plain && src0->ne[0] % 32 == 0 && ggml_d3d12_src1_prec_allows_q8(dst);
+    d3d12_pipeline * matrix = matrix_ok ? ggml_d3d12_get_matrix_pipeline(dev, src0->type, src1->type == GGML_TYPE_F16) : nullptr;
+    // GGML_D3D12_MATRIX_EMU=1 (tests only): the same kernel with plain loops, on any card
+    static const char * emu_env = getenv("GGML_D3D12_MATRIX_EMU");
+    if (matrix_ok && !matrix && emu_env && atoi(emu_env) != 0 && src0->type != GGML_TYPE_F32) {
+        std::vector<std::string> d = { define, "BIG_TILE", "BT_TM=128", "BT_TN=64", "BT_RM=8", "BT_RN=4", "BT_LAYOUT=1", "BT_ASPLIT=1", "BT_AMODE=2",
+                                       "BT_BVEC=1", "BT_HALF=1", "BT_LINALG", "LA_EMU", "LA_M=64", "LA_N=32", "LA_WS=64" };
+        if (src1->type == GGML_TYPE_F16) {
+            d.push_back("SRC1_F16");
+        }
+        matrix = &ggml_d3d12_get_pipeline(dev, "mul_mat_matrix_emu", hlsl_mul_mat_tiled, d);
+    }
+    d3d12_pipeline & pipeline = matrix ? *matrix : ggml_d3d12_get_pipeline(dev, "mul_mat_tiled", hlsl_mul_mat_tiled, defines,
                                                         use_dp4a ? D3D_SHADER_MODEL_6_4 : D3D_SHADER_MODEL_6_0);
 
     const d3d12_binding b0 = ggml_d3d12_bind_tensor(src0);
     const d3d12_binding b1 = ggml_d3d12_bind_tensor(src1);
-    const d3d12_binding bd = ggml_d3d12_bind_tensor(dst);
+    const d3d12_binding bd = ggml_d3d12_bind_tensor(out ? out : dst);
     const size_t        t0 = ggml_type_size(src0->type);
     const size_t        t1 = ggml_type_size(src1->type);
 
@@ -1905,11 +2131,34 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
         (uint32_t) (dst->ne[2] * dst->ne[3]),
     };
 
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { b1.va, b0.va, bd.va };
+    if (bias || res) {
+        const d3d12_binding ba = bias ? ggml_d3d12_bind_tensor(bias) : bd;
+        const d3d12_binding br = res ? ggml_d3d12_bind_tensor(res) : bd;
+        params.insert(params.end(), { bias ? ba.elem_offset : 0u, res ? br.elem_offset : 0u });
+        uavs.insert(uavs.end(), { ba.va, br.va });
+    }
+    if (norm_w) {
+        uavs.resize(5, bd.va);   // u3 and u4 stay unused without bias and res
+        const d3d12_binding bw  = ggml_d3d12_bind_tensor(norm_w);
+        const d3d12_binding bb  = fuse.norm_b ? ggml_d3d12_bind_tensor(fuse.norm_b) : bw;
+        const d3d12_binding bb2 = fuse.norm_b2 ? ggml_d3d12_bind_tensor(fuse.norm_b2) : bw;
+        params.insert(params.end(), { bw.elem_offset, bb.elem_offset, bb2.elem_offset, ggml_d3d12_u32_from_f32(fuse.norm_eps) });
+        uavs.insert(uavs.end(), { bw.va, bb.va, bb2.va });
+    }
+    if (fuse.rope) {
+        uavs.resize(8, bd.va);
+        const d3d12_binding bp = ggml_d3d12_bind_tensor(fuse.rope->src[1]);
+        params.insert(params.end(), { bp.elem_offset, (uint32_t) (fuse.rope->ne[0] * fuse.rope->ne[1]),
+                                      ggml_d3d12_u32_from_f32(powf(ggml_get_op_params_f32(fuse.rope, 5), -2.0f / fuse.rope->ne[0])) });
+        uavs.push_back(bp.va);
+    }
+
     // tile sizes must match TILE_M and TILE_N in mul_mat_tiled.hlsl
     const uint32_t tiles_m  = CEIL_DIV((uint32_t) dst->ne[0], big ? bt_tm : tile_m);
     const uint32_t tiles_n  = CEIL_DIV((uint32_t) dst->ne[1], big ? bt_tn : 32u);
     const uint32_t batches  = (uint32_t) (dst->ne[2] * dst->ne[3]);
-    ggml_d3d12_dispatch(dev, pipeline, params, { b1.va, b0.va, bd.va }, tiles_m * tiles_n * batches);
+    ggml_d3d12_dispatch(dev, pipeline, params, uavs, tiles_m * tiles_n * batches);
 }
 
 // up to 3 matrices sharing src1 in one dispatch; every matrix owns a range of workgroups
@@ -1952,11 +2201,52 @@ static uint32_t ggml_d3d12_tpr_cap(const d3d12_device_ctx & dev, uint32_t units,
     return (dev.vendor_id == 0x1ED5 && units >= 112 && units <= 128 && dev.mm_tpr_max == 32) ? 8u : dev.mm_tpr_max;
 }
 
-static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1, const std::vector<d3d12_mat_slot> & mats) {
+// exp1564: glu = 1 (SWIGLU) or 2 (GEGLU): mats = { gate, up }, both with the GLU node as dst; split kernel only (see ggml_d3d12_fusable_glu)
+// exp1576: Q6_K output layer for one token: all words from the top 2 bits of the weights, then only the words close to the best one exactly
+// (mul_mat_head.hlsl). The other words keep a slightly wrong value far below the best, so this is not for perplexity or log probabilities.
+// GGML_D3D12_HEAD2=N turns it on, N = margin in spreads of all values (5 is a good value; 1 or higher)
+static bool ggml_d3d12_mul_mat_head(d3d12_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1, ggml_tensor * dst) {
+    static const float margin = [] { const char * e = getenv("GGML_D3D12_HEAD2"); return e ? (float) atof(e) : 0.0f; }();
+    if (margin < 1.0f || src0->type != GGML_TYPE_Q6_K || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_nrows(dst) != 1 || ggml_nrows(src1) != 1 ||
+        dst->ne[0] < 65536 || dst->ne[0] > 256 * 2048 || src0->ne[2] != 1 || src0->ne[3] != 1 || src0->ne[0] % 256 != 0 || src1->nb[0] != 4 || dst->nb[0] != 4) {
+        return false;
+    }
+    const uint32_t cap = 4096, list = 1024;   // as in mul_mat_head.hlsl
+    if (!dev.collecting && !dev.head_scratch) {
+        dev.head_scratch = ggml_d3d12_create_buffer(dev, (list + 3 * cap) * 4, D3D12_HEAP_TYPE_DEFAULT, L"ggml_d3d12 head scratch");
+        GGML_ASSERT(dev.head_scratch);
+    }
+    const D3D12_GPU_VIRTUAL_ADDRESS scratch = dev.head_scratch ? dev.head_scratch->GetGPUVirtualAddress() : 0;
+    const d3d12_binding b0 = ggml_d3d12_bind_tensor(src0), b1 = ggml_d3d12_bind_tensor(src1), bd = ggml_d3d12_bind_tensor(dst);
+    const uint32_t      rows = (uint32_t) dst->ne[0];
+    std::vector<uint32_t> params = { b0.elem_offset, b1.elem_offset, bd.elem_offset, rows, (uint32_t) src0->ne[0], (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)), 0u };
+    memcpy(&params[6], &margin, sizeof(margin));
+    const uint32_t groups[4] = { CEIL_DIV(rows, 32u), CEIL_DIV(rows, 2048u), CEIL_DIV(rows, 2048u), cap / 16 };
+    for (int stage = 0; stage < 4; stage++) {
+        d3d12_pipeline & p = ggml_d3d12_get_pipeline(dev, "mul_mat_head", hlsl_mul_mat_head, { "STAGE=" + std::to_string(stage), stage == 3 ? "WG_SIZE=128" : "WG_SIZE=256" });
+        if (stage > 0) {
+            dev.barrier_pending = !dev.no_barrier;   // every stage reads what the one before wrote
+        }
+        ggml_d3d12_dispatch(dev, p, params, { b0.va, b1.va, bd.va, scratch }, groups[stage]);
+    }
+    return true;
+}
+
+// the RMS_NORM + MUL that the last group of a product runs (FUSE_NORM in mul_mat_vec.hlsl)
+struct d3d12_norm_tail {
+    ggml_tensor * w   = nullptr;
+    ggml_tensor * dst = nullptr;
+    float         eps = 0.0f;
+};
+
+static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1, const std::vector<d3d12_mat_slot> & mats, int glu = 0, const d3d12_norm_tail & tail = {}) {
     GGML_ASSERT(!mats.empty() && mats.size() <= 3);
     ggml_tensor * src0 = mats[0].src0;
     if (mats.size() == 1 && mats[0].add == nullptr && ggml_d3d12_use_tiled_tail(dev, src0, src1, mats[0].dst)) {
         ggml_d3d12_mul_mat_tiled(dev, src0, src1, mats[0].dst);
+        return;
+    }
+    if (mats.size() == 1 && mats[0].add == nullptr && ggml_d3d12_mul_mat_head(dev, src0, src1, mats[0].dst)) {
         return;
     }
     if (ggml_d3d12_mul_mat_scalar_needed(src0)) {
@@ -1993,14 +2283,19 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
     // GGML_D3D12_MV_PERCOL=N sets the column limit on any GPU (0 = off).
     static const int percol_env = [] { const char * e = getenv("GGML_D3D12_MV_PERCOL"); return e ? atoi(e) : -1; }();
     const uint32_t percol_max = percol_env >= 0 ? (uint32_t) percol_env : 15u;   // exp850: all GPUs (RX R9700 3.3-3.5x at 4-8 tokens, exp845)
-    const bool     mc_type  = (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0) && dev.mv_multi;
+    // exp1572: the MTT S80 kernel (SPLIT_S, below) also for 2..8 columns; GGML_D3D12_MV_SPLIT_NC=1 same group shape as one column, 2 = one row per thread
+    static const char * split_nc_env_var = getenv("GGML_D3D12_MV_SPLIT_NC");
+    const int split_nc_env = ggml_d3d12_switch(dev, split_nc_env_var, GGML_D3D12_MTT_MV_SPLIT_NC);
+    const bool     split_nc = split_nc_env != 0 && dev.vendor_id == 0x1ED5 && mats[0].dst->ne[1] > 1 && mats[0].dst->ne[1] <= 8 && src1->type == GGML_TYPE_F32 &&
+                              ggml_d3d12_split_type(dev, src0->type);
+    const bool     mc_type  = (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0) && dev.mv_multi && !split_nc;
     const bool     per_col  = mats[0].dst->ne[1] > 1 && (uint32_t) mats[0].dst->ne[1] <= percol_max && !mc_type;
     const bool     one_col  = (mats[0].dst->ne[1] == 1 || per_col) && src0->type != GGML_TYPE_F32;
     // exp872: 2..4 columns of IQ3 types in one dispatch, each weight decoded once for every column (MTP verify batches);
     // GGML_D3D12_MV_NC=0 turns it off
     static const int nc_env = [] { const char * e = getenv("GGML_D3D12_MV_NC"); return e ? atoi(e) : 1; }();
     const uint32_t ncols_fixed = nc_env != 0 && per_col && mats[0].dst->ne[1] <= 8 && src1->type == GGML_TYPE_F32 &&   // exp885: up to 8
-                                 (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S ||
+                                 (split_nc || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S ||
                                   // exp875: the generated column-loop copies of the other single-column kernels
                                   src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
                                   src0->type == GGML_TYPE_Q2_K || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ2_S ||
@@ -2033,6 +2328,7 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
     if (ggml_d3d12_iq_gs(dev, src0->type)) {
         defines.push_back("IQ_GS");
     }
+    ggml_d3d12_iq_nosh(dev, defines, src0->type);
     // exp972/exp973: Q6_K matvec that loads every quant byte once (dequant_row.hlsli), single column and NCOLS; GGML_D3D12_Q6K_V2=0 = old code
     static const bool q6k_v2 = [] { const char * e = getenv("GGML_D3D12_Q6K_V2"); return !e || atoi(e) != 0; }();
     if (q6k_v2 && src0->type == GGML_TYPE_Q6_K && one_col && !multi_col && src1->type == GGML_TYPE_F32) {
@@ -2050,22 +2346,39 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
     // Kernel with the blocks of a row split over SPLIT_S groups of 128 threads and SPLIT_M rows per thread that share the src1 values.
     // GGML_D3D12_MV_SPLIT=0 turns it off, 2 turns it on for every GPU
     static const int split_env = [] { const char * e = getenv("GGML_D3D12_MV_SPLIT"); return e ? atoi(e) : 1; }();
-    const bool split = (split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) && one_col && !multi_col && !ncols_fixed && !rpt2 && src1->type == GGML_TYPE_F32 &&
-                       (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    const bool split = (split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) && one_col && !multi_col && (!ncols_fixed || split_nc) && !rpt2 && src1->type == GGML_TYPE_F32 &&
+                       ggml_d3d12_split_type(dev, src0->type);
     uint32_t split_m = 0;
     if (split) {
         uint64_t rows = 0;
         for (const auto & m : mats) {
             rows += (uint64_t) m.dst->ne[0];
         }
-        split_m = rows <= 2048 ? 1u : 2u;
-        const uint32_t split_s = rows <= 2048 ? 4u : 2u;
+        const bool narrow = (rows <= 2048 && !glu) || (ncols_fixed && split_nc_env == 2 && !glu);
+        split_m = narrow ? 1u : 2u;
+        const uint32_t split_s = narrow ? 4u : 2u;
+        if (ncols_fixed) {
+            defines.push_back("SPLIT_NC=" + std::to_string(ncols_fixed));
+        }
         defines.push_back("SPLIT_S=" + std::to_string(split_s));
+        // exp1573: the same kernel without shifts per block; GGML_D3D12_MV_SPLIT_NOSH=1 turns it on
+        static const char * nosh_var = getenv("GGML_D3D12_MV_SPLIT_NOSH");
+        const bool nosh = ggml_d3d12_switch(dev, nosh_var, GGML_D3D12_MTT_MV_SPLIT_NOSH) != 0;
+        if (nosh) {
+            defines.push_back("SPLIT_NOSH");
+        }
         defines.push_back("SPLIT_M=" + std::to_string(split_m));
         defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
     }
+    GGML_ASSERT((!glu && !tail.dst) || split);
+    if (tail.dst) {
+        defines.push_back("FUSE_NORM");
+    }
+    if (glu) {
+        defines.push_back("FUSE_GLU=" + std::to_string(glu));
+    }
     d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
-    const uint32_t rows_per_wg = split ? 16u * split_m : (D3D12_WG_SIZE / tpr) * (rpt2 ? 2u : 1u);
+    const uint32_t rows_per_wg = glu ? 16u : split ? 16u * split_m : (D3D12_WG_SIZE / tpr) * (rpt2 ? 2u : 1u);
 
     const d3d12_binding b1 = ggml_d3d12_bind_tensor(src1);
     const size_t        t0 = ggml_type_size(src0->type);   // block size in bytes for quant types
@@ -2084,6 +2397,18 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { b1.va };
     uint32_t total_wg = 0;
     for (size_t i = 0; i < 3; i++) {
+        if (i == 1 && tail.dst) {
+            const uint32_t n_tickets = 1024;
+            if (!dev.collecting && !dev.tickets) {
+                dev.tickets = ggml_d3d12_create_buffer(dev, n_tickets * 4, D3D12_HEAP_TYPE_DEFAULT, L"ggml_d3d12 tickets");   // new buffers are zero
+                GGML_ASSERT(dev.tickets);
+            }
+            const d3d12_binding bw = ggml_d3d12_bind_tensor(tail.w), bn = ggml_d3d12_bind_tensor(tail.dst);
+            params.insert(params.end(), { bw.elem_offset, bn.elem_offset, dev.next_ticket++ % n_tickets, ggml_d3d12_u32_from_f32(tail.eps) });
+            params.insert(params.end(), 10, 0u);
+            uavs.insert(uavs.end(), { bw.va, bn.va, dev.tickets ? dev.tickets->GetGPUVirtualAddress() : 0 });
+            continue;
+        }
         if (i >= mats.size()) {
             for (int j = 0; j < 14; j++) {
                 params.push_back(0);
@@ -2095,7 +2420,7 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
         const d3d12_binding    bd = ggml_d3d12_bind_tensor(m.dst);
         const d3d12_binding    ba = m.add ? ggml_d3d12_bind_tensor(m.add) : bd;
         if (i > 0) {
-            params[10 + i] = total_wg;
+            params[10 + i] = glu ? 0xFFFFFFFFu : total_wg;   // glu: every group computes both matrices
         }
         params.insert(params.end(), {
             b0.elem_offset, bd.elem_offset, (uint32_t) m.dst->ne[0],
@@ -2105,7 +2430,9 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
             m.add ? (uint32_t) (m.add->nb[1] / 4) : 0u, m.add ? (uint32_t) (m.add->nb[2] / 4) : 0u, m.add ? (uint32_t) (m.add->nb[3] / 4) : 0u,
         });
         uavs.insert(uavs.end(), { b0.va, bd.va, ba.va });
-        total_wg += CEIL_DIV((uint32_t) m.dst->ne[0], rows_per_wg) * (uint32_t) (m.dst->ne[2] * m.dst->ne[3]);
+        if (!glu || i == 0) {
+            total_wg += CEIL_DIV((uint32_t) m.dst->ne[0], rows_per_wg) * (uint32_t) (m.dst->ne[2] * m.dst->ne[3]);
+        }
     }
     // columns are processed 4 at a time; every chunk re-reads src0 (fine for decode, slow for long prompts)
     for (uint32_t col0 = 0; col0 < (uint32_t) dst0->ne[1]; col0 += max_cols) {
@@ -2226,9 +2553,35 @@ static void ggml_d3d12_mul_mat_id(d3d12_device_ctx & dev, ggml_tensor * as, ggml
         return;
     }
     std::vector<std::string> defines = { define, "TPR=" + std::to_string(tpr), "N_MATS=1", "MMID" };
+    // exp1575: these products always ran the general column loop. GGML_D3D12_MMID_FAST=1 takes the one-column kernels,
+    // 2 also the split kernel of the MTT S80 (see ggml_d3d12_mul_mat_vec)
+    static const char * fast_env_var = getenv("GGML_D3D12_MMID_FAST");
+    const int fast_env = ggml_d3d12_switch(dev, fast_env_var, GGML_D3D12_MTT_MMID_FAST);
+    const bool     fast  = fast_env != 0 && as->type != GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
+    const bool     split = fast && fast_env == 2 && dev.vendor_id == 0x1ED5 &&
+                           (as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K);
+    const uint32_t split_m = as->ne[1] * ggml_nelements(ids) <= 2048 ? 1u : 2u;
+    if (fast) {
+        defines.push_back("ONE_COL");
+        if (as->type == GGML_TYPE_Q6_K) {
+            defines.push_back("Q6K_V2");
+        }
+    }
+    if (split) {
+        static const char * nosh_var = getenv("GGML_D3D12_MV_SPLIT_NOSH");
+        const bool nosh = ggml_d3d12_switch(dev, nosh_var, GGML_D3D12_MTT_MV_SPLIT_NOSH) != 0;
+        if (nosh) {
+            defines.push_back("SPLIT_NOSH");
+        }
+        const uint32_t split_s = split_m == 1 ? 4u : 2u;
+        defines.push_back("SPLIT_S=" + std::to_string(split_s));
+        defines.push_back("SPLIT_M=" + std::to_string(split_m));
+        defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
+    }
     if (ggml_d3d12_iq_gs(dev, as->type)) {
         defines.push_back("IQ_GS");
     }
+    ggml_d3d12_iq_nosh(dev, defines, as->type);
     d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
 
     const d3d12_binding b0 = ggml_d3d12_bind_tensor(as);
@@ -2259,7 +2612,7 @@ static void ggml_d3d12_mul_mat_id(d3d12_device_ctx & dev, ggml_tensor * as, ggml
         (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4),
     });
 
-    const uint32_t rows_per_wg = D3D12_WG_SIZE / tpr;
+    const uint32_t rows_per_wg = split ? 16u * split_m : D3D12_WG_SIZE / tpr;
     const uint32_t total_wg    = CEIL_DIV((uint32_t) as->ne[1], rows_per_wg) *
                                  (uint32_t) (ids->ne[0] * ids->ne[1]);
     ggml_d3d12_dispatch(dev, pipeline, params, { b1.va, b0.va, bd.va, bd.va, bi.va }, total_wg);
@@ -2293,6 +2646,292 @@ static ggml_tensor * ggml_d3d12_fusable_addend(const ggml_tensor * mm, const ggm
     return other;
 }
 
+// exp1567: MUL_MAT at node i with F16 weights in the big tile, followed by the ADD of a bias and / or the ADD of a residual: returns the nodes
+// that one dispatch covers (1 = nothing fused). GGML_D3D12_FUSE_BIAS=1 turns it on.
+static int ggml_d3d12_tiled_addends(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, ggml_tensor *& bias, ggml_tensor *& res) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_BIAS");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_BIAS, GGML_D3D12_INTEL_FUSE_BIAS) != 0;
+    static const bool other = getenv("GGML_D3D12_BIGTILE") || getenv("GGML_D3D12_BT_F16") || getenv("GGML_D3D12_BT_MIN");   // tile choice forced by hand
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!on || other || !GGML_D3D12_BIGTILE || dev.no_fuse || mm->src[0]->type != GGML_TYPE_F16 || mm->src[0]->ne[0] % 32 != 0 || mm->ne[1] < (dev.vendor_id == 0x1ED5 ? 16 : 128)) {
+        return 1;
+    }
+    const auto separate = [&](const ggml_tensor * out) {
+        return !ggml_d3d12_ranges_overlap(out, mm->src[0]) && !ggml_d3d12_ranges_overlap(out, mm->src[1]);
+    };
+    int n = 1;
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+        ggml_tensor * add = cgraph->nodes[i + 1];
+        ggml_tensor * b   = ggml_d3d12_fusable_addend(mm, add);
+        if (b && ggml_nrows(b) == 1 && separate(add) && !ggml_d3d12_ranges_overlap(add, b)) {
+            bias = b;
+            n    = 2;
+        }
+    }
+    if (n == 1 ? ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD }) : ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+        ggml_tensor * prev = cgraph->nodes[i + n - 1];
+        ggml_tensor * add  = cgraph->nodes[i + n];
+        ggml_tensor * r    = ggml_d3d12_fusable_addend(prev, add);
+        // the residual may be the memory of the sum itself: every element is read by the thread that writes it
+        if (r && ggml_are_same_shape(r, add) && ggml_is_contiguous(r) && separate(add) && (r->data == add->data || !ggml_d3d12_ranges_overlap(add, r)) &&
+            (!bias || !ggml_d3d12_ranges_overlap(add, bias))) {
+            res = r;
+            n++;
+        }
+    }
+    return n;
+}
+
+// exp1577: one product + ADD (mats, up to node j - 1) with the RMS_NORM + MUL of the sum right behind it: returns 2 when the split kernel can do
+// all of it, GGML_D3D12_FUSE_NORM=1 turns it on. The result may lie on the inputs of the product: every group is done reading them by then
+static ggml_tensor * ggml_d3d12_rms_norm_mul_weight(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i);
+// exp1608: weight types of the split matrix-vector kernel; Q8_0 with GGML_D3D12_MV_SPLIT_Q8=1
+static bool ggml_d3d12_split_type(d3d12_device_ctx & dev, ggml_type t) {
+    static const char * q8_var = getenv("GGML_D3D12_MV_SPLIT_Q8");
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+           (t == GGML_TYPE_Q8_0 && ggml_d3d12_switch(dev, q8_var, GGML_D3D12_MTT_MV_SPLIT_Q8) != 0);
+}
+// exp1624: columns of t (a result of the split matrix-vector kernel) when one dispatch covers all of them: 1, or 2..8 with GGML_D3D12_MV_SPLIT_NC. 0 = no
+static bool ggml_d3d12_split_cols(d3d12_device_ctx & dev, const ggml_tensor * t) {
+    static const char * nc_var = getenv("GGML_D3D12_MV_SPLIT_NC");
+    static const bool   other  = getenv("GGML_D3D12_MV_NC") || getenv("GGML_D3D12_MV_PERCOL");   // column kernels chosen by hand
+    return ggml_nrows(t) == 1 || (!other && dev.vendor_id == 0x1ED5 && t->ne[1] <= 8 && ggml_nrows(t) == t->ne[1] && ggml_d3d12_switch(dev, nc_var, GGML_D3D12_MTT_MV_SPLIT_NC) != 0);
+}
+
+static int ggml_d3d12_fusable_norm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int j, const ggml_tensor * src1, const std::vector<d3d12_mat_slot> & mats, d3d12_norm_tail & tail) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_NORM");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_NORM) != 0;
+    static const int  split_env = [] { const char * e = getenv("GGML_D3D12_MV_SPLIT"); return e ? atoi(e) : 1; }();
+    static const bool rpt2      = [] { const char * e = getenv("GGML_D3D12_MV_RPT"); return e && atoi(e) == 2; }();
+    if (!on || rpt2 || dev.no_fuse || !(split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) || mats.size() != 1 || !mats[0].add || j + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor *   sum  = mats[0].dst;
+    ggml_tensor *   norm = cgraph->nodes[j];
+    const ggml_type t    = mats[0].src0->type;
+    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != sum || !ggml_d3d12_split_cols(dev, sum) || src1->type != GGML_TYPE_F32 || !ggml_d3d12_split_type(dev, t) ||
+        (norm->flags & sum->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_is_contiguous(sum) || sum->ne[0] > 65536) {
+        return 0;
+    }
+    ggml_tensor * w   = ggml_d3d12_rms_norm_mul_weight(dev, cgraph, j);
+    ggml_tensor * mul = cgraph->nodes[j + 1];
+    if (!w || ggml_nrows(w) != 1 || !ggml_is_contiguous(mul) || ggml_d3d12_ranges_overlap(mul, sum) || ggml_d3d12_ranges_overlap(mul, w)) {
+        return 0;
+    }
+    tail = { w, mul, ggml_get_op_params_f32(norm, 0) };
+    return 2;
+}
+
+// exp1564: a gate and an up product (nodes i, i + 1) whose only reader is the SWIGLU / GEGLU at node i + 2: one dispatch writes the GLU result.
+// Only for the split matrix-vector kernel (one column, Moore Threads). GGML_D3D12_FUSE_GLU=1 turns it on.
+// Returns 0 (not fused), 1 (SWIGLU) or 2 (GEGLU) and then changes mats to { gate, up } with the GLU node as dst.
+static int ggml_d3d12_fusable_glu(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, int j, ggml_tensor * src1, std::vector<d3d12_mat_slot> & mats) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_GLU");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_GLU, GGML_D3D12_INTEL_FUSE_GLU) != 0;
+    static const int  split_env = [] { const char * e = getenv("GGML_D3D12_MV_SPLIT"); return e ? atoi(e) : 1; }();
+    static const bool rpt2      = [] { const char * e = getenv("GGML_D3D12_MV_RPT"); return e && atoi(e) == 2; }();
+    if (!on || rpt2 || dev.no_fuse || !(split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) || mats.size() != 2 || j != i + 2 ||
+        mats[0].add || mats[1].add || j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_GLU) {
+        return 0;
+    }
+    ggml_tensor *     glu = cgraph->nodes[j];
+    const ggml_glu_op op  = ggml_get_glu_op(glu);
+    const ggml_type   t   = mats[0].src0->type;
+    if ((op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) || !glu->src[1] || !ggml_d3d12_split_cols(dev, glu) || glu->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        !ggml_d3d12_split_type(dev, t) || !ggml_is_contiguous(glu) ||
+        !ggml_are_same_shape(mats[0].dst, mats[1].dst) || ggml_d3d12_ranges_overlap(glu, src1) ||
+        !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    if (glu->src[0] == mats[1].dst && glu->src[1] == mats[0].dst) {
+        std::swap(mats[0], mats[1]);
+    } else if (glu->src[0] != mats[0].dst || glu->src[1] != mats[1].dst) {
+        return 0;
+    }
+    mats[0].dst = mats[1].dst = glu;
+    return op == GGML_GLU_OP_SWIGLU ? 1 : 2;
+}
+
+// exp1589: MUL_MAT at node i with F16 weights in the big tile, whose rows are gate|up, and the GLU over the two halves of its result right
+// behind it: one dispatch writes the GLU result. Returns 0 (not fused), 1 (SWIGLU) or 2 (GEGLU). GGML_D3D12_FUSE_GLU=1 turns it on.
+static int ggml_d3d12_tiled_glu(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_GLU");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_GLU, GGML_D3D12_INTEL_FUSE_GLU) != 0;
+    static const bool other = getenv("GGML_D3D12_BIGTILE") || getenv("GGML_D3D12_BT_F16") || getenv("GGML_D3D12_BT_MIN");   // tile choice forced by hand
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!on || other || !GGML_D3D12_BIGTILE || dev.no_fuse || mm->src[0]->type != GGML_TYPE_F16 || mm->src[0]->ne[0] % 32 != 0 || mm->ne[0] % 2 != 0 ||
+        mm->ne[1] < (dev.vendor_id == 0x1ED5 ? 16 : 128) || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 1 })) {   // not ggml_can_fuse: the GLU is half as wide
+        return 0;
+    }
+    ggml_tensor *     glu = cgraph->nodes[i + 1];
+    const ggml_glu_op op  = ggml_get_glu_op(glu);
+    if ((op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) || glu->src[0] != mm || glu->src[1] || ggml_get_op_params_i32(glu, 1) != 0 ||
+        glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || ggml_d3d12_ranges_overlap(glu, mm->src[0]) || ggml_d3d12_ranges_overlap(glu, mm->src[1])) {
+        return 0;
+    }
+    return op == GGML_GLU_OP_SWIGLU ? 1 : 2;
+}
+
+// exp1597: MUL_MAT at node i with F16 weights in the big tile, whose rows are heads, and a plain NeoX ROPE over all of them, or in place over the
+// first ones: the product turns the pairs before it writes them. Returns the nodes consumed (0 = not fused). GGML_D3D12_FUSE_ROPE=1 turns it on.
+static bool ggml_d3d12_is_noop(const ggml_tensor * node);
+static int ggml_d3d12_tiled_rope(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, d3d12_tile_fuse & fuse) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_ROPE");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_ROPE, GGML_D3D12_INTEL_FUSE_ROPE) != 0;
+    static const bool other = getenv("GGML_D3D12_BIGTILE") || getenv("GGML_D3D12_BT_F16") || getenv("GGML_D3D12_BT_MIN");   // tile choice forced by hand
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!on || other || !GGML_D3D12_BIGTILE || dev.no_fuse || mm->src[0]->type != GGML_TYPE_F16 || mm->src[0]->ne[0] % 32 != 0 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+        mm->ne[1] < (dev.vendor_id == 0x1ED5 ? 16 : 128) || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && j - i <= 4 && ggml_d3d12_is_noop(cgraph->nodes[j])) {
+        j++;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_ROPE) {
+        return 0;
+    }
+    int iv = j - 1;   // the heads: a view or reshape of the product
+    while (iv > i && cgraph->nodes[iv] != cgraph->nodes[j]->src[0]) {
+        iv--;
+    }
+    if (iv == i || cgraph->nodes[iv]->src[0] != mm) {
+        return 0;
+    }
+    ggml_tensor * v = cgraph->nodes[iv], * rope = cgraph->nodes[j], * pos = rope->src[1];
+    const int64_t hd = v->ne[0], m = mm->ne[0];
+    if ((hd != 16 && hd != 32 && hd != 64) || m % hd != 0 || hd * v->ne[1] > m || v->ne[2] != mm->ne[1] || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
+        v->nb[1] != hd * sizeof(float) || v->nb[2] != mm->nb[1] || v->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32 || rope->src[2] || !(rope->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] < mm->ne[1] || ggml_get_op_params_i32(rope, 1) != hd || ggml_get_op_params_i32(rope, 2) != GGML_ROPE_TYPE_NEOX ||
+        ggml_get_op_params_i32(rope, 15) != 0 || ggml_get_op_params_f32(rope, 6) != 1.0f || ggml_get_op_params_f32(rope, 7) != 0.0f || ggml_get_op_params_f32(rope, 8) != 1.0f) {
+        return 0;
+    }
+    const auto same = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const d3d12_binding x = ggml_d3d12_bind_tensor(a), y = ggml_d3d12_bind_tensor(b);
+        return x.va == y.va && x.elem_offset == y.elem_offset;
+    };
+    if (!same(v, mm)) {
+        return 0;
+    }
+    if (same(rope, mm)) {   // in place: nothing runs between the two, so nobody can see the product before the turn
+        if (rope->nb[1] != v->nb[1] || rope->nb[2] != v->nb[2]) {
+            return 0;
+        }
+        fuse.out = mm;
+    } else {
+        if (hd * v->ne[1] != m || !ggml_is_contiguous(rope) || !ggml_node_has_n_uses(cgraph, i, 1) || ggml_node_get_use_count(cgraph, iv) != 1 || (v->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            ggml_d3d12_ranges_overlap(rope, mm->src[0]) || ggml_d3d12_ranges_overlap(rope, mm->src[1])) {
+            return 0;
+        }
+        fuse.out = rope;
+    }
+    if (ggml_d3d12_ranges_overlap(fuse.out, pos)) {
+        return 0;
+    }
+    fuse.rope = rope;
+    return j - i + 1;
+}
+
+// Everything behind the product at node i that the F16 big tile takes along: a GLU, or bias and / or residual, or [bias and] an activation
+// (exp1592, GGML_D3D12_FUSE_POSTACT=1). Returns the nodes of the dispatch (1 = the product alone) and fills fuse
+static int ggml_d3d12_tiled_tail(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, d3d12_tile_fuse & fuse) {
+    static const char * act_on_var = getenv("GGML_D3D12_FUSE_POSTACT");
+    const bool act_on = ggml_d3d12_switch(dev, act_on_var, GGML_D3D12_MTT_FUSE_POSTACT) != 0;
+    static const bool other  = getenv("GGML_D3D12_BIGTILE") || getenv("GGML_D3D12_BT_F16") || getenv("GGML_D3D12_BT_MIN");   // tile choice forced by hand
+    if (const int glu = ggml_d3d12_tiled_glu(dev, cgraph, i)) {
+        fuse.act = glu == 1 ? "BT_SWIGLU" : "BT_GEGLU";
+        fuse.out = cgraph->nodes[i + 1];
+        return 2;
+    }
+    if (const int nr = ggml_d3d12_tiled_rope(dev, cgraph, i, fuse)) {
+        return nr;
+    }
+    int n = ggml_d3d12_tiled_addends(dev, cgraph, i, fuse.bias, fuse.res);
+    ggml_tensor * mm = cgraph->nodes[i];
+    fuse.out = cgraph->nodes[i + n - 1];
+    if (!act_on || other || !GGML_D3D12_BIGTILE || dev.no_fuse || fuse.res || mm->src[0]->type != GGML_TYPE_F16 || mm->src[0]->ne[0] % 32 != 0 ||
+        mm->ne[1] < (dev.vendor_id == 0x1ED5 ? 16 : 128) ||
+        !(n == 1 ? ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY }) : ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY }))) {
+        return n;
+    }
+    ggml_tensor * act = cgraph->nodes[i + n];
+    const char *  def = nullptr;
+    switch (ggml_get_unary_op(act)) {
+        case GGML_UNARY_OP_GELU_ERF: def = "BT_GELU_ERF"; break;
+        case GGML_UNARY_OP_GELU:     def = "BT_GELU";     break;
+        case GGML_UNARY_OP_RELU:     def = "BT_RELU";     break;
+        case GGML_UNARY_OP_SILU:     def = "BT_SILU";     break;
+        default: break;
+    }
+    if (!def || act->type != GGML_TYPE_F32 || !ggml_is_contiguous(act) || ggml_d3d12_ranges_overlap(act, mm->src[0]) || ggml_d3d12_ranges_overlap(act, mm->src[1]) ||
+        (fuse.bias && ggml_d3d12_ranges_overlap(act, fuse.bias))) {
+        return n;
+    }
+    fuse.act = def;
+    fuse.out = act;
+    return n + 1;
+}
+
+// exp1590, exp1592: RMS_NORM or NORM at node i, MUL by one row, up to two ADDs of one row, all read only by the big f16 product behind them: the
+// product normalises its columns while it stages them, and takes its own tail along. Returns the nodes consumed (0 = not fused), mm_i = the
+// node of the product. GGML_D3D12_FUSE_PRENORM=1 turns it on.
+static int ggml_d3d12_tiled_prenorm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, d3d12_tile_fuse & fuse, int & mm_i) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_PRENORM");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_PRENORM) != 0;
+    static const bool other = getenv("GGML_D3D12_BIGTILE") || getenv("GGML_D3D12_BT_F16") || getenv("GGML_D3D12_BT_MIN");   // tile choice forced by hand
+    if (!on || other || !GGML_D3D12_BIGTILE || dev.no_fuse) {
+        return 0;
+    }
+    ggml_tensor * norm = cgraph->nodes[i];
+    ggml_tensor * x    = norm->src[0];
+    ggml_tensor * prev = norm;
+    ggml_tensor * rows[3] = {};
+    ggml_op       ops[5]  = { norm->op };
+    int           j       = i + 1;
+    for (; j < cgraph->n_nodes && j - i <= 3; j++) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op != (j == i + 1 ? GGML_OP_MUL : GGML_OP_ADD) || (t->src[0] != prev && t->src[1] != prev)) {
+            break;
+        }
+        ggml_tensor * r = t->src[0] == prev ? t->src[1] : t->src[0];
+        if (r == prev || t->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || ggml_nrows(r) != 1 || !ggml_are_same_shape(t, norm) || r->ne[0] != norm->ne[0]) {
+            break;
+        }
+        rows[j - i - 1] = r;
+        ops[j - i]      = t->op;
+        prev            = t;
+    }
+    if (!rows[0] || j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || cgraph->nodes[j]->src[1] != prev || cgraph->nodes[j]->src[2] || cgraph->nodes[j]->src[3]) {
+        return 0;
+    }
+    ggml_tensor * mm = cgraph->nodes[j];
+    ggml_tensor * a  = mm->src[0];
+    ops[j - i] = GGML_OP_MUL_MAT;
+    int idx[5];
+    for (int q = 0; q <= j - i; q++) {
+        idx[q] = i + q;
+    }
+    if (a->type != GGML_TYPE_F16 || a->ne[0] % 32 != 0 || mm->ne[1] < (dev.vendor_id == 0x1ED5 ? 16 : 128) || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
+        !ggml_d3d12_use_tiled(dev, a, x, mm) || !ggml_can_fuse_subgraph_ext(cgraph, idx, j - i + 1, ops, &j, 1)) {
+        return 0;
+    }
+    d3d12_tile_fuse f;
+    const int       n = ggml_d3d12_tiled_tail(dev, cgraph, j, f);
+    for (const ggml_tensor * t : { (const ggml_tensor *) x, (const ggml_tensor *) a, (const ggml_tensor *) rows[0], (const ggml_tensor *) rows[1], (const ggml_tensor *) rows[2] }) {
+        if (t && ggml_d3d12_ranges_overlap(f.out, t)) {
+            return 0;
+        }
+    }
+    fuse          = f;
+    fuse.norm_w   = rows[0];
+    fuse.norm_b   = rows[1];
+    fuse.norm_b2  = rows[2];
+    fuse.center   = norm->op == GGML_OP_NORM;
+    fuse.norm_eps = ggml_get_op_params_f32(norm, 0);
+    mm_i          = j;
+    return j - i + n;
+}
+
 // encode the MUL_MAT at node i together with up to two following MUL_MATs that share src1, each with its
 // optional bias/residual ADD; returns the number of graph nodes consumed
 static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
@@ -2305,6 +2944,14 @@ static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cg
     }
     // long prompts: the tiled kernel alone, no grouping or ADD fusion (the matvec path made pp512 7x slower on the S80)
     if (ggml_d3d12_use_tiled(dev, first->src[0], src1, first)) {
+        d3d12_tile_fuse fuse;
+        const int       n = ggml_d3d12_tiled_tail(dev, cgraph, i, fuse);
+        ggml_d3d12_group_barrier(dev, cgraph->nodes + i, n);
+        ggml_d3d12_mul_mat_tiled(dev, first->src[0], src1, first, fuse);
+        return n;
+    }
+    // exp1609: the same for float weights whose K is not a multiple of 32 (GGML_D3D12_TILED_TAIL=2): 4 columns per dispatch otherwise
+    if (ggml_d3d12_use_tiled_tail(dev, first->src[0], src1, first)) {
         ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 1);
         ggml_d3d12_mul_mat_tiled(dev, first->src[0], src1, first);
         return 1;
@@ -2315,7 +2962,8 @@ static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cg
     const size_t max_mats = (dev.no_fuse || dev.vendor_id == 0x8086) ? 1 : 3;
     while (j < cgraph->n_nodes && mats.size() < max_mats) {
         ggml_tensor * node = cgraph->nodes[j];
-        if (node->op != GGML_OP_MUL_MAT || node->src[1] != src1 || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+        if (node->op != GGML_OP_MUL_MAT || node->src[2] || node->src[3] || node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) != (first->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
             node->src[0]->type != first->src[0]->type || node->src[0]->ne[0] != first->src[0]->ne[0] ||
             node->src[0]->ne[2] != first->src[0]->ne[2] || node->src[0]->ne[3] != first->src[0]->ne[3] ||
             node->src[0]->nb[0] != ggml_type_size(node->src[0]->type)) {
@@ -2331,7 +2979,7 @@ static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cg
         d3d12_mat_slot slot = { node->src[0], node, nullptr };
         int consumed = 1;
         if (!dev.no_fuse && ggml_can_fuse(cgraph, j, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
-            ggml_tensor * addend = ggml_d3d12_fusable_addend(node, cgraph->nodes[j + 1]);
+            ggml_tensor * addend = dev.gdn_skip.count(cgraph->nodes[j + 1]) ? nullptr : ggml_d3d12_fusable_addend(node, cgraph->nodes[j + 1]);
             // b += mul_mat(a, b): the fused kernel would overwrite src1 while other workgroups still read it
             bool ok = addend != nullptr && addend != node->src[1] && cgraph->nodes[j + 1]->data != node->src[1]->data;
             for (const auto & m : mats) {
@@ -2352,6 +3000,17 @@ static int ggml_d3d12_encode_mul_mat_group(d3d12_device_ctx & dev, const ggml_cg
         ggml_d3d12_mul_mat(dev, first->src[0], src1, first);
         return 1;
     }
+    d3d12_norm_tail tail;
+    if (const int n = ggml_d3d12_fusable_norm(dev, cgraph, j, src1, mats, tail)) {
+        ggml_d3d12_group_barrier(dev, cgraph->nodes + i, j + n - i);
+        ggml_d3d12_mul_mat_group(dev, src1, mats, 0, tail);
+        return j + n - i;
+    }
+    if (const int glu = ggml_d3d12_fusable_glu(dev, cgraph, i, j, src1, mats)) {
+        ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 3);
+        ggml_d3d12_mul_mat_group(dev, src1, mats, glu);
+        return 3;
+    }
     ggml_d3d12_group_barrier(dev, cgraph->nodes + i, j - i);
     ggml_d3d12_mul_mat_group(dev, src1, mats);
     return j - i;
@@ -2369,8 +3028,12 @@ static const char * ggml_d3d12_float_type_define(ggml_type t, std::vector<std::s
 // or with a following SCALE by `post_scale` (then `dst` is the SCALE node);
 // with `add` (needs `wgt`) the input is add->src[0] + add->src[1], written to `add` as well (fused ADD + RMS_NORM + MUL, `src` = add->src[0])
 static void ggml_d3d12_rms_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_tensor * norm, ggml_tensor * dst, ggml_tensor * wgt,
-                                float post_scale = 1.0f, ggml_tensor * add = nullptr) {
+                                float post_scale = 1.0f, ggml_tensor * add = nullptr, ggml_tensor * gate = nullptr) {
     std::vector<std::string> defines;
+    if (gate) {
+        GGML_ASSERT(wgt && !add);
+        defines.push_back("GATE_SILU");
+    }
     if (wgt) {
         defines.push_back("FUSE_MUL");
     }
@@ -2407,6 +3070,11 @@ static void ggml_d3d12_rms_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_
     if (add) {
         uavs.push_back(bb.va);
         uavs.push_back(ba.va);
+    }
+    if (gate) {
+        const d3d12_binding bg = ggml_d3d12_bind_tensor(gate);
+        params.insert(params.end(), { bg.elem_offset, (uint32_t) (gate->nb[1] / 4), (uint32_t) (gate->nb[2] / 4), (uint32_t) (gate->nb[3] / 4) });
+        uavs.push_back(bg.va);
     }
     ggml_d3d12_dispatch(dev, pipeline, params, uavs, n_rows);
 }
@@ -3742,19 +4410,36 @@ static void ggml_d3d12_add_id(d3d12_device_ctx & dev, ggml_tensor * src0, ggml_t
     ggml_d3d12_dispatch(dev, pipeline, params, { b0.va, b1.va, bi.va, bd.va }, CEIL_DIV(ne, (uint32_t) D3D12_WG_SIZE));
 }
 
-static void ggml_d3d12_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_tensor * dst) {
-    d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "norm", hlsl_norm, {});
+// exp1567: with wgt (and bias) dst is the MUL (ADD) node: dst = norm(src) * wgt [+ bias]
+static void ggml_d3d12_norm(d3d12_device_ctx & dev, ggml_tensor * src, ggml_tensor * norm, ggml_tensor * dst, ggml_tensor * wgt = nullptr, ggml_tensor * bias = nullptr) {
+    std::vector<std::string> defines;
+    if (wgt) {
+        defines.push_back("FUSE_MUL");
+    }
+    if (bias) {
+        defines.push_back("FUSE_ADD");
+    }
+    d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "norm", hlsl_norm, defines);
     const d3d12_binding bs = ggml_d3d12_bind_tensor(src);
     const d3d12_binding bd = ggml_d3d12_bind_tensor(dst);
     const uint32_t n_rows  = (uint32_t) ggml_nrows(dst);
-    const std::vector<uint32_t> params = {
+    std::vector<uint32_t> params = {
         bs.elem_offset, bd.elem_offset, (uint32_t) (src->nb[0] / 4),
         (uint32_t) (src->nb[1] / 4), (uint32_t) (src->nb[2] / 4), (uint32_t) (src->nb[3] / 4),
         (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4), (uint32_t) (dst->nb[3] / 4),
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], n_rows,
-        ggml_d3d12_u32_from_f32(ggml_get_op_params_f32(dst, 0)),
+        ggml_d3d12_u32_from_f32(ggml_get_op_params_f32(norm, 0)),
     };
-    ggml_d3d12_dispatch(dev, pipeline, params, { bs.va, bd.va }, n_rows);
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { bs.va, bd.va };
+    if (wgt) {
+        for (ggml_tensor * t : { wgt, bias ? bias : wgt }) {
+            const d3d12_binding bt = ggml_d3d12_bind_tensor(t);
+            params.insert(params.end(), { bt.elem_offset, (uint32_t) t->ne[1], (uint32_t) t->ne[2], (uint32_t) t->ne[3],
+                                          (uint32_t) (t->nb[1] / 4), (uint32_t) (t->nb[2] / 4), (uint32_t) (t->nb[3] / 4) });
+            uavs.push_back(bt.va);
+        }
+    }
+    ggml_d3d12_dispatch(dev, pipeline, params, uavs, n_rows);
 }
 
 // the f32 weight of a MUL at node i + 1 that can be fused into the RMS_NORM at node i, else nullptr
@@ -3802,10 +4487,58 @@ static int ggml_d3d12_encode_add_rms_norm(d3d12_device_ctx & dev, const ggml_cgr
     return 3;
 }
 
+static bool ggml_d3d12_is_noop(const ggml_tensor * node);
+
+static int ggml_d3d12_fuse_gdn_level(const d3d12_device_ctx & dev) {   // 1: norms, decay and beta inside GATED_DELTA_NET (exp1574); 2: the ADD of the decay bias too (exp1595)
+    static const char * level_var = getenv("GGML_D3D12_FUSE_GDN");
+    const int level = ggml_d3d12_switch(dev, level_var, GGML_D3D12_MTT_FUSE_GDN);
+    return level;
+}
+static bool ggml_d3d12_fuse_gdn(const d3d12_device_ctx & dev) {
+    return ggml_d3d12_fuse_gdn_level(dev) != 0;
+}
+
+// exp1574: RMS_NORM + MUL(w) at nodes i, i + 1, then (views and) SILU(z) + MUL: the gated norm behind the linear attention in one
+// dispatch. Returns the nodes consumed, 0 = not fused
+static int ggml_d3d12_encode_norm_gate(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, ggml_tensor * w) {
+    int s = i + 2;
+    while (s < cgraph->n_nodes && s < i + 5 && cgraph->nodes[s]->op != GGML_OP_UNARY && ggml_d3d12_is_noop(cgraph->nodes[s])) {
+        s++;
+    }
+    if (!ggml_d3d12_fuse_gdn(dev) || s + 1 >= cgraph->n_nodes || cgraph->nodes[s]->op != GGML_OP_UNARY) {
+        return 0;
+    }
+    ggml_tensor * norm = cgraph->nodes[i];
+    ggml_tensor * nw   = cgraph->nodes[i + 1];
+    ggml_tensor * silu = cgraph->nodes[s];
+    ggml_tensor * mul  = cgraph->nodes[s + 1];
+    ggml_tensor * z    = silu->src[0];
+    if (mul->op != GGML_OP_MUL || mul->src[0] != nw || mul->src[1] != silu || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        !ggml_node_has_n_uses(cgraph, i + 1, 1) || !ggml_node_has_n_uses(cgraph, s, 1) || ((nw->flags | silu->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+        (silu->flags & mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || z->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(z, mul) || !ggml_are_same_shape(norm, mul) || z->nb[0] != sizeof(float) || mul->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    // dst may share memory with an input only element by element
+    const std::array<ggml_tensor *, 3> in = { norm->src[0], z, w };
+    for (const ggml_tensor * t : in) {
+        if (ggml_d3d12_ranges_overlap(t, mul) && !(t->data == mul->data && ggml_are_same_shape(t, mul) && ggml_are_same_stride(t, mul))) {
+            return 0;
+        }
+    }
+    ggml_tensor * const nodes[4] = { norm, nw, silu, mul };
+    ggml_d3d12_group_barrier(dev, nodes, 4);
+    ggml_d3d12_rms_norm(dev, norm->src[0], norm, mul, w, 1.0f, nullptr, z);
+    return s + 2 - i;
+}
+
 // RMS_NORM at node i followed by a MUL with a broadcastable f32 weight: one dispatch; returns nodes consumed
 static int ggml_d3d12_encode_rms_norm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * norm = cgraph->nodes[i];
     if (ggml_tensor * w = ggml_d3d12_rms_norm_mul_weight(dev, cgraph, i)) {
+        if (const int n = ggml_d3d12_encode_norm_gate(dev, cgraph, i, w)) {
+            return n;
+        }
         ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 2);
         ggml_d3d12_rms_norm(dev, norm->src[0], norm, cgraph->nodes[i + 1], w);
         return 2;
@@ -4042,6 +4775,12 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
             defines.push_back("Q_FROM_MEM");   // exp162: q not held in registers; Intel only (RX crashed, S80 pp -11%)
         }
     }
+    // exp1582: all K/V entries in one block and no sink: pass 1 writes dst, no COMBINE dispatch (short contexts, robot action models)
+    static const char * one_env = getenv("GGML_D3D12_FA_ONE");
+    const bool          one_blk = ggml_d3d12_switch(dev, one_env, GGML_D3D12_MTT_FA_ONE, GGML_D3D12_INTEL_FA_ONE) != 0 && decode && !sinks && (uint32_t) (rows ? rows->ne[0] : k->ne[1]) <= blk;
+    if (one_blk) {
+        defines.push_back("ONE_BLOCK");
+    }
     d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "flash_attn", hlsl_flash_attn, defines);
 
     const uint32_t n_head      = (uint32_t) q->ne[2];
@@ -4107,7 +4846,7 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
     if (combine_par) {
         combine_defines.push_back("COMBINE_PAR");
     }
-    d3d12_pipeline & combine = ggml_d3d12_get_pipeline(dev, "flash_attn", hlsl_flash_attn, combine_defines);
+    d3d12_pipeline * combine = one_blk ? nullptr : &ggml_d3d12_get_pipeline(dev, "flash_attn", hlsl_flash_attn, combine_defines);
 
     for (uint64_t row0 = 0, n = 0; row0 < n_rows; row0 += n) {
         n = std::min(n_rows - row0, std::max<uint64_t>(1, std::min(dev.fa_work / row_work, tmp_rows)));
@@ -4142,8 +4881,10 @@ static void ggml_d3d12_flash_attn_ext(d3d12_device_ctx & dev, ggml_tensor * dst)
         }
         ggml_d3d12_dispatch(dev, pipeline, params, uavs,
                             decode ? (uint32_t) (n / (gq * qr)) * n_blocks : CEIL_DIV((uint32_t) n * n_blocks, (uint32_t) D3D12_FLASH_ATTN_WG));
-        ggml_d3d12_dispatch(dev, combine, params, uavs,
-                            CEIL_DIV((uint32_t) n * (combine_par ? (uint32_t) (v->ne[0] / 4) : 1u), (uint32_t) D3D12_FLASH_ATTN_WG));
+        if (combine) {
+            ggml_d3d12_dispatch(dev, *combine, params, uavs,
+                                CEIL_DIV((uint32_t) n * (combine_par ? (uint32_t) (v->ne[0] / 4) : 1u), (uint32_t) D3D12_FLASH_ATTN_WG));
+        }
     }
 }
 
@@ -4170,6 +4911,23 @@ static void ggml_d3d12_gated_delta_net(d3d12_device_ctx & dev, ggml_tensor * dst
     if (cache) {
         defines.push_back("STATE_OUT");
     }
+    // exp1622: pending words to run before the new ones; with keep the state after them is the state output
+    const bool replay = dst->src[6] != nullptr;
+    const bool keep   = replay && ggml_get_op_params_i32(dst, 2) != 0;
+    if (replay) {
+        defines.push_back("REPLAY");
+    }
+    const auto                         plan = dev.gdn_plan.find(dst);
+    const d3d12_device_ctx::gdn_raw *  raw  = plan != dev.gdn_plan.end() ? &plan->second : nullptr;
+    if (raw) {
+        q = raw->q;
+        k = raw->k;
+        b = raw->b;
+        defines.push_back("RAW_IN");
+        if (raw->dt) {
+            defines.push_back("DECAY_BIAS");
+        }
+    }
     // LANES threads per state row (one thread per row leaves the GPU idle: Qwen3.5-9B has 32 x 128 rows per sequence);
     // GGML_D3D12_GDN_LANES=1 = one thread per row
     static const char * lanes_env = getenv("GGML_D3D12_GDN_LANES");
@@ -4180,12 +4938,13 @@ static void ggml_d3d12_gated_delta_net(d3d12_device_ctx & dev, ggml_tensor * dst
     if (lanes > 1) {
         defines.push_back("LANES=" + std::to_string(lanes));
     }
+    GGML_ASSERT(!raw || lanes > 1);
     d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "gated_delta_net", hlsl_gated_delta_net, defines);
 
     const d3d12_binding bq = ggml_d3d12_bind_tensor(q);
     const d3d12_binding bk = ggml_d3d12_bind_tensor(k);
     const d3d12_binding bv = ggml_d3d12_bind_tensor(v);
-    const d3d12_binding bg = ggml_d3d12_bind_tensor(g);
+    const d3d12_binding bg = ggml_d3d12_bind_tensor(raw ? raw->alpha : g);
     const d3d12_binding bb = ggml_d3d12_bind_tensor(b);
     const d3d12_binding bs = ggml_d3d12_bind_tensor(s);
     const d3d12_binding bd = ggml_d3d12_bind_tensor(dst);
@@ -4210,12 +4969,40 @@ static void ggml_d3d12_gated_delta_net(d3d12_device_ctx & dev, ggml_tensor * dst
         n_rows, ggml_d3d12_u32_from_f32(1.0f / sqrtf((float) S_v)),
         offset_st, slot_stride,
     };
+    const d3d12_binding bw = raw ? ggml_d3d12_bind_tensor(raw->a) : bd;
+    const d3d12_binding bt = raw && raw->dt ? ggml_d3d12_bind_tensor(raw->dt) : bd;
+    if (raw) {
+        // alpha is [H, n_tokens, n_seqs] where g is [1, H, n_tokens, n_seqs]
+        params[16] = (uint32_t) (raw->alpha->nb[0] / 4);
+        params[17] = (uint32_t) (raw->alpha->nb[1] / 4);
+        params[18] = (uint32_t) (raw->alpha->nb[2] / 4);
+        params.insert(params.end(), { bw.elem_offset, ggml_d3d12_u32_from_f32(raw->eps_q), ggml_d3d12_u32_from_f32(raw->post_q),
+                                      ggml_d3d12_u32_from_f32(raw->eps_k), ggml_d3d12_u32_from_f32(raw->post_k) });
+        if (raw->dt) {
+            params.push_back(bt.elem_offset);
+        }
+    }
+    std::array<d3d12_binding, 4> brep = {};   // pending k, v, gates + betas, number of words to replay per sequence
+    if (replay) {
+        GGML_ASSERT(!raw);
+        for (int i = 0; i < 4; i++) {
+            brep[i] = ggml_d3d12_bind_tensor(dst->src[6 + i]);
+            params.push_back(brep[i].elem_offset);
+        }
+        for (int i = 6; i < 9; i++) {
+            for (int d = 1; d < 4; d++) {
+                params.push_back((uint32_t) (dst->src[i]->nb[d] / 4));
+            }
+        }
+        params.push_back((uint32_t) ggml_get_op_params_i32(dst, 1));
+        params.push_back(keep ? 1u : 0u);
+    }
     const size_t t0_idx = 30;
 
     // with one snapshot the state carries over between token ranges, so long prompts are split to bound the
     // work per command list (same budget as flash attention)
     const uint64_t tok_work = std::max<uint64_t>(1, (uint64_t) n_rows * 3 * S_v);
-    const uint32_t chunk    = K == 1 ? (uint32_t) std::max<uint64_t>(1, D3D12_FLASH_ATTN_WORK / tok_work) : n_tokens;
+    const uint32_t chunk    = K == 1 && !keep ? (uint32_t) std::max<uint64_t>(1, D3D12_FLASH_ATTN_WORK / tok_work) : n_tokens;
     const bool     big      = (uint64_t) n_tokens * tok_work > D3D12_FLASH_ATTN_WORK;
     for (uint32_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         params[t0_idx]     = t0;
@@ -4228,6 +5015,17 @@ static void ggml_d3d12_gated_delta_net(d3d12_device_ctx & dev, ggml_tensor * dst
         std::vector<D3D12_GPU_VIRTUAL_ADDRESS> uavs = { bq.va, bk.va, bv.va, bg.va, bb.va, bs.va, bd.va };
         if (cache) {
             uavs.push_back(bst.va);
+        }
+        if (raw) {
+            uavs.push_back(bw.va);
+            if (raw->dt) {
+                uavs.push_back(bt.va);
+            }
+        }
+        if (replay) {
+            for (const d3d12_binding & r : brep) {
+                uavs.push_back(r.va);
+            }
         }
         ggml_d3d12_dispatch(dev, pipeline, params, uavs, CEIL_DIV(n_rows * lanes, (uint32_t) D3D12_WG_SIZE));
     }
@@ -4582,6 +5380,216 @@ static bool ggml_d3d12_is_noop(const ggml_tensor * node) {
            node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_RESHAPE;
 }
 
+// exp1574: finds the GATED_DELTA_NET nodes whose q / k norm, decay and beta steps can be computed inside the kernel. These steps are then
+// left out, so the values they start from must stay untouched until the GATED_DELTA_NET itself runs. Short batches only: the kernel
+// repeats the norms for every state row.
+static void ggml_d3d12_plan_gdn(d3d12_device_ctx & dev, const ggml_cgraph * cgraph) {
+    dev.gdn_plan.clear();
+    dev.gdn_skip.clear();
+    if (!ggml_d3d12_fuse_gdn(dev) || dev.no_fuse) {
+        return;
+    }
+    static const char * lanes_env = getenv("GGML_D3D12_GDN_LANES");
+    for (int g = 0; g < cgraph->n_nodes; g++) {
+        ggml_tensor * gdn = cgraph->nodes[g];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET || (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || gdn->src[2]->ne[2] > 8 ||
+            gdn->src[2]->ne[0] % 32 != 0 || gdn->src[3]->ne[0] != 1 || gdn->src[6] || lanes_env) {
+            continue;
+        }
+        int  skipped[9], ns = 0;
+        // a node in front of g with one use that nobody else reads: its index goes to skipped
+        auto single = [&](const ggml_tensor * t, ggml_op op) {
+            for (int i = g - 1; t && t->op == op && i >= 0 && i >= g - 64; i--) {
+                if (cgraph->nodes[i] == t) {
+                    const bool ok = ggml_node_get_use_count(cgraph, i) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && (t->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                                    t->type == GGML_TYPE_F32 && (op == GGML_OP_RESHAPE || !t->view_src);
+                    if (ok) {
+                        skipped[ns++] = i;
+                    }
+                    return ok;
+                }
+            }
+            return false;
+        };
+        d3d12_device_ctx::gdn_raw r = {};
+        auto norm = [&](ggml_tensor * sc, ggml_tensor *& x, float & eps, float & post) {
+            if (!single(sc, GGML_OP_SCALE) || ggml_get_op_params_f32(sc, 1) != 0.0f || !single(sc->src[0], GGML_OP_RMS_NORM)) {
+                return false;
+            }
+            x    = sc->src[0]->src[0];
+            eps  = ggml_get_op_params_f32(sc->src[0], 0);
+            post = ggml_get_op_params_f32(sc, 0);
+            return x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float);
+        };
+        if (!norm(gdn->src[0], r.q, r.eps_q, r.post_q) || !norm(gdn->src[1], r.k, r.eps_k, r.post_k)) {
+            continue;
+        }
+        // the order of the calls above and below: q scale, q norm, k scale, k norm, reshape, mul, softplus, sigmoid
+        ggml_tensor * rs = gdn->src[3], * mul = rs->src[0], * bs = gdn->src[4];
+        if (!single(rs, GGML_OP_RESHAPE) || !single(mul, GGML_OP_MUL) || !single(mul->src[0], GGML_OP_UNARY) || !single(bs, GGML_OP_UNARY)) {
+            continue;
+        }
+        const int64_t H = gdn->src[2]->ne[1];
+        r.alpha = mul->src[0]->src[0];
+        r.a     = mul->src[1];
+        r.b     = bs->src[0];
+        if (ggml_get_unary_op(mul->src[0]) != GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(bs) != GGML_UNARY_OP_SIGMOID || r.alpha->type != GGML_TYPE_F32 ||
+            r.a->type != GGML_TYPE_F32 || r.b->type != GGML_TYPE_F32 || r.a->ne[0] != H || ggml_nrows(r.a) != 1 || r.a->nb[0] != sizeof(float) ||
+            r.alpha->ne[0] != H || r.alpha->ne[1] != gdn->src[2]->ne[2] || r.alpha->ne[2] != gdn->src[2]->ne[3] || r.alpha->ne[3] != 1) {
+            continue;
+        }
+        ggml_tensor * add = r.alpha;
+        if (ggml_d3d12_fuse_gdn_level(dev) >= 2 && ns == 8 && add->op == GGML_OP_ADD && add->src[1]->type == GGML_TYPE_F32 && add->src[1]->ne[0] == H &&
+            ggml_nrows(add->src[1]) == 1 && add->src[1]->nb[0] == sizeof(float) && add->src[0]->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(add->src[0], add) && single(add, GGML_OP_ADD)) {
+            r.alpha = add->src[0];
+            r.dt    = add->src[1];
+        }
+        // from the first reader that is left out up to the GATED_DELTA_NET nothing that still runs may write to a value, nor may the result land on it
+        const std::array<std::pair<const ggml_tensor *, int>, 6> in = { { { r.q, skipped[1] }, { r.k, skipped[3] }, { r.alpha, skipped[r.dt ? 8 : 6] }, { r.a, skipped[6] }, { r.b, skipped[7] }, { r.dt ? r.dt : r.a, skipped[r.dt ? 8 : 6] } } };
+        bool ok = ns == (r.dt ? 9 : 8);
+        for (const auto & t : in) {
+            for (int i = t.second + 1; i <= g && ok; i++) {
+                const ggml_tensor * n = cgraph->nodes[i];
+                ok = std::find(skipped, skipped + ns, i) != skipped + ns || ggml_d3d12_is_noop(n) || !ggml_d3d12_ranges_overlap(n, t.first);
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        dev.gdn_plan[gdn] = r;
+        for (int i = 0; i < ns; i++) {
+            dev.gdn_skip[cgraph->nodes[skipped[i]]] = true;
+        }
+    }
+}
+
+// exp1595: CONCAT(state, x) -> VIEW -> CPY(cache) and -> SSM_CONV for one new word (Qwen3.5: every linear attention layer): the SSM_CONV reads state and x
+// itself and writes the new state, the CONCAT and the CPY are left out. The state may be read from the place the new one goes to: one thread owns a channel.
+static void ggml_d3d12_plan_conv(d3d12_device_ctx & dev, const ggml_cgraph * cgraph) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_CONV");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_CONV) != 0;
+    dev.conv_plan.clear();
+    if (!on || dev.no_fuse) {
+        return;
+    }
+    const auto root    = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    const auto same    = [&](const ggml_tensor * a, const ggml_tensor * b) { return root(a)->buffer == root(b)->buffer && a->data == b->data; };
+    const auto overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {   // of the tensors themselves, not of the cache they are views of
+        return root(a)->buffer == root(b)->buffer && (const char *) a->data < (const char *) b->data + ggml_nbytes(b) && (const char *) b->data < (const char *) a->data + ggml_nbytes(a);
+    };
+    for (int c = 0; c < cgraph->n_nodes; c++) {
+        ggml_tensor * conv = cgraph->nodes[c];
+        if (conv->op != GGML_OP_SSM_CONV || !(conv->flags & GGML_TENSOR_FLAG_COMPUTE) || conv->type != GGML_TYPE_F32 || conv->ne[1] != 1 || conv->ne[2] != 1 || conv->ne[3] != 1) {
+            continue;
+        }
+        const ggml_tensor * cat = conv->src[0], * w = conv->src[1];
+        if (cat->op != GGML_OP_CONCAT || cat->type != GGML_TYPE_F32 || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_op_params_i32(cat, 0) != 0 || w->type != GGML_TYPE_F32) {
+            continue;
+        }
+        d3d12_device_ctx::conv_raw r = { cat->src[0], cat->src[1], nullptr, false };
+        const int64_t n_old = w->ne[0] - 1, nr = cat->ne[1];
+        if (n_old < 1 || n_old > 7 || r.state->ne[0] != n_old || r.x->ne[0] != 1 || r.state->type != GGML_TYPE_F32 || r.x->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.state) ||
+            root(r.state)->data == nullptr || root(r.x)->data == nullptr) {
+            continue;
+        }
+        int at = -1, cp = -1;
+        for (int i = c - 1; i >= 0 && i >= c - 64 && at < 0; i--) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n == cat) {
+                at = i;
+            } else if (n->op == GGML_OP_CPY && n->src[0]->op == GGML_OP_VIEW && n->src[0]->view_src == cat) {
+                cp = i;
+            }
+        }
+        if (at < 0 || cp < 0 || ggml_node_get_use_count(cgraph, at) != 2) {   // read by the SSM_CONV and by the view of the CPY only
+            continue;
+        }
+        r.cpy = cgraph->nodes[cp];
+        const ggml_tensor * last = r.cpy->src[0];
+        if ((r.cpy->flags & GGML_TENSOR_FLAG_OUTPUT) || r.cpy->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.cpy) || ggml_nelements(r.cpy) != n_old * nr || r.cpy->data == nullptr ||
+            last->ne[0] != n_old || last->ne[1] != nr || last->nb[0] != cat->nb[0] || last->nb[1] != cat->nb[1] || last->view_offs != cat->nb[0]) {
+            continue;
+        }
+        r.in_place = same(r.cpy, r.state);
+        const bool          act = c + 1 < cgraph->n_nodes && cgraph->nodes[c + 1]->op == GGML_OP_UNARY && cgraph->nodes[c + 1]->src[0] == conv;
+        const ggml_tensor * out[2] = { conv, act ? cgraph->nodes[c + 1] : conv };
+        bool ok = (r.in_place || !overlap(r.cpy, r.state)) && !overlap(r.cpy, r.x) && !overlap(r.cpy, w);
+        for (const ggml_tensor * o : out) {
+            ok = ok && !overlap(o, r.state) && !overlap(o, r.x) && !overlap(o, r.cpy);
+        }
+        // the reads move from the CONCAT to the SSM_CONV, the write of the new state from the CPY to the SSM_CONV
+        for (int i = at + 1; i < c && ok; i++) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (i == cp || ggml_d3d12_is_noop(n) || dev.gdn_skip.count(n)) {
+                continue;
+            }
+            ok = !overlap(n, r.state) && !overlap(n, r.x) && !overlap(n, r.cpy);
+            for (int k = 0; k < GGML_MAX_SRC && ok && i > cp; k++) {
+                ok = !n->src[k] || !overlap(n->src[k], r.cpy);
+            }
+        }
+        if (ok) {
+            dev.conv_plan[conv]                = r;
+            dev.gdn_skip[cgraph->nodes[at]]    = true;
+            dev.gdn_skip[r.cpy]                = true;
+        }
+    }
+}
+
+// SSM_CONV [+ SILU] with a plan of ggml_d3d12_plan_conv; returns the number of nodes consumed
+static int ggml_d3d12_encode_conv_state(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i, const d3d12_device_ctx::conv_raw & r) {
+    ggml_tensor * node = cgraph->nodes[i], * dst = node;
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }) && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU &&
+        cgraph->nodes[i + 1]->type == GGML_TYPE_F32 && ggml_are_same_shape(node, cgraph->nodes[i + 1])) {
+        dst = cgraph->nodes[i + 1];
+    }
+    ggml_tensor conv = *node, cpy = *r.cpy;
+    conv.src[0] = r.state;
+    conv.src[2] = r.x;
+    cpy.src[0]  = r.state;
+    ggml_tensor * tmp[3] = { &conv, &cpy, dst };
+    ggml_d3d12_group_barrier(dev, tmp, dst == node ? 2 : 3);
+
+    std::vector<std::string> defines = { "STATE_IO", "N_OLD=" + std::to_string(r.state->ne[0]) };
+    if (r.in_place) {
+        defines.push_back("IN_PLACE");
+    }
+    if (dst != node) {
+        defines.push_back("FUSE_SILU");
+    }
+    d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "ssm_conv", hlsl_ssm_conv, defines);
+    const d3d12_binding b0 = ggml_d3d12_bind_tensor(r.state), b1 = ggml_d3d12_bind_tensor(node->src[1]), bd = ggml_d3d12_bind_tensor(dst);
+    const d3d12_binding bn = ggml_d3d12_bind_tensor(r.cpy), bx = ggml_d3d12_bind_tensor(r.x);
+    const uint32_t      ne = (uint32_t) ggml_nelements(dst);
+    const std::vector<uint32_t> params = {
+        b0.elem_offset, b1.elem_offset, bd.elem_offset, bn.elem_offset, bx.elem_offset,
+        (uint32_t) (node->src[1]->nb[1] / 4), (uint32_t) (dst->nb[0] / 4), (uint32_t) (r.x->nb[1] / 4), ne,
+    };
+    ggml_d3d12_dispatch(dev, pipeline, params, { b0.va, b1.va, bd.va, bn.va, bx.va }, CEIL_DIV(ne, (uint32_t) D3D12_WG_SIZE));
+    return dst == node ? 1 : 2;
+}
+
+// the barrier of a GATED_DELTA_NET group: with a plan the kernel reads the values in front of the left out steps
+static void ggml_d3d12_gdn_barrier(d3d12_device_ctx & dev, ggml_tensor * const * nodes, int n) {
+    const auto plan = dev.gdn_plan.find(nodes[0]);
+    if (plan == dev.gdn_plan.end()) {
+        ggml_d3d12_group_barrier(dev, nodes, n);
+        return;
+    }
+    ggml_tensor gdn = *nodes[0];
+    gdn.src[0] = plan->second.q;
+    gdn.src[1] = plan->second.k;
+    gdn.src[3] = plan->second.alpha;
+    gdn.src[4] = plan->second.b;
+    gdn.src[6] = plan->second.a;
+    gdn.src[7] = plan->second.dt;
+    ggml_tensor * tmp[4] = { &gdn };
+    GGML_ASSERT(n <= 4);
+    std::copy(nodes + 1, nodes + n, tmp + 1);
+    ggml_d3d12_group_barrier(dev, tmp, n);
+}
+
 // GATED_DELTA_NET + the CPY of its state snapshots into the recurrent cache (same conditions as
 // ggml_cuda_try_gdn_cache_fusion): the kernel writes the states straight into the cache view; returns the number
 // of nodes consumed, 0 when the pattern does not match
@@ -4622,7 +5630,7 @@ static int ggml_d3d12_encode_gdn_cache(d3d12_device_ctx & dev, const ggml_cgraph
         cache->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
         return 0;
     }
-    ggml_d3d12_group_barrier(dev, cgraph->nodes + i, j - i + 1);
+    ggml_d3d12_gdn_barrier(dev, cgraph->nodes + i, j - i + 1);
     ggml_d3d12_gated_delta_net(dev, gdn, cache, K > 1 ? (uint32_t) (cache->nb[2] / sizeof(float)) : 0u);
     return j - i + 1;
 }
@@ -4671,6 +5679,172 @@ static int ggml_d3d12_encode_hc_post_gate(d3d12_device_ctx & dev, const ggml_cgr
     return n;
 }
 
+// exp1564: [ADD +] SILU / SIGMOID / SOFTPLUS + MUL as one dispatch: dst = act(a [+ c]) * b (gates of the linear attention, SILU + MUL MLPs).
+// GGML_D3D12_FUSE_ACT=1 turns it on. Returns the nodes consumed, 0 = not fused.
+static int ggml_d3d12_encode_act_mul(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_ACT");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_ACT) != 0;
+    if (!on || dev.no_fuse) {
+        return 0;
+    }
+    ggml_tensor * add = cgraph->nodes[i]->op == GGML_OP_ADD ? cgraph->nodes[i] : nullptr;
+    const int     n   = add ? 3 : 2;
+    if (add ? !ggml_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }) : !ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+        return 0;
+    }
+    ggml_tensor *       un  = cgraph->nodes[i + n - 2];
+    if (dev.gdn_skip.count(un)) {
+        return 0;
+    }
+    ggml_tensor *       mul = cgraph->nodes[i + n - 1];
+    ggml_tensor *       a   = add ? add->src[0] : un->src[0];
+    ggml_tensor *       c   = add ? add->src[1] : nullptr;
+    ggml_tensor *       b   = mul->src[0] == un ? mul->src[1] : mul->src[0];
+    const ggml_unary_op op  = ggml_get_unary_op(un);
+    if ((op != GGML_UNARY_OP_SILU && op != GGML_UNARY_OP_SIGMOID && op != GGML_UNARY_OP_SOFTPLUS) || b == un || (add && un->src[0] != add) ||
+        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || (c && c->type != GGML_TYPE_F32) || un->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, mul) || !ggml_is_contiguous(mul)) {
+        return 0;
+    }
+    // dst may share memory with an input only element by element
+    const std::array<ggml_tensor *, 3> in = { a, b, c };
+    for (const ggml_tensor * t : in) {
+        if (t && ggml_d3d12_ranges_overlap(t, mul) && !(t->data == mul->data && ggml_are_same_shape(t, mul) && ggml_is_contiguous(t))) {
+            return 0;
+        }
+    }
+    std::vector<std::string> defines = { op == GGML_UNARY_OP_SILU ? "SILU" : op == GGML_UNARY_OP_SIGMOID ? "SIGMOID" : "SOFTPLUS" };
+    if (c) {
+        defines.push_back("HAS_ADD");
+    }
+    ggml_d3d12_group_barrier(dev, cgraph->nodes + i, n);
+    d3d12_pipeline &    pipeline = ggml_d3d12_get_pipeline(dev, "act_mul", hlsl_act_mul, defines);
+    const d3d12_binding ba = ggml_d3d12_bind_tensor(a);
+    const d3d12_binding bb = ggml_d3d12_bind_tensor(b);
+    const d3d12_binding bc = c ? ggml_d3d12_bind_tensor(c) : ba;
+    const d3d12_binding bd = ggml_d3d12_bind_tensor(mul);
+    const ggml_tensor * cc = c ? c : a;
+    const uint32_t      ne = (uint32_t) ggml_nelements(mul);
+    const std::vector<uint32_t> params = {
+        ne, bd.elem_offset, (uint32_t) mul->ne[0], (uint32_t) mul->ne[1], (uint32_t) mul->ne[2],
+        ba.elem_offset, (uint32_t) (a->nb[0] / 4), (uint32_t) (a->nb[1] / 4), (uint32_t) (a->nb[2] / 4), (uint32_t) (a->nb[3] / 4),
+        bb.elem_offset, (uint32_t) (b->nb[0] / 4), (uint32_t) (b->nb[1] / 4), (uint32_t) (b->nb[2] / 4), (uint32_t) (b->nb[3] / 4),
+        (uint32_t) b->ne[0], (uint32_t) b->ne[1], (uint32_t) b->ne[2], (uint32_t) b->ne[3],
+        bc.elem_offset, (uint32_t) (cc->nb[0] / 4), (uint32_t) (cc->nb[1] / 4), (uint32_t) (cc->nb[2] / 4), (uint32_t) (cc->nb[3] / 4),
+        (uint32_t) cc->ne[0], (uint32_t) cc->ne[1], (uint32_t) cc->ne[2], (uint32_t) cc->ne[3],
+    };
+    ggml_d3d12_dispatch(dev, pipeline, params, { ba.va, bb.va, bc.va, bd.va }, CEIL_DIV(ne, (uint32_t) D3D12_WG_SIZE));
+    return n;
+}
+
+// exp1567: NORM + MUL [+ ADD] (a layer norm) as one dispatch; GGML_D3D12_FUSE_LN=1 turns it on. Returns the nodes consumed, 0 = not fused
+static int ggml_d3d12_encode_layer_norm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    static const char * on_var = getenv("GGML_D3D12_FUSE_LN");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_FUSE_LN, GGML_D3D12_INTEL_FUSE_LN) != 0;
+    if (!on || dev.no_fuse || !ggml_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL })) {
+        return 0;
+    }
+    ggml_tensor * norm = cgraph->nodes[i];
+    ggml_tensor * mul  = cgraph->nodes[i + 1];
+    // the second operand of a MUL / ADD of `x`, when the shader can read it: f32, full rows, broadcast over dims 1..3
+    const auto operand = [](const ggml_tensor * op, const ggml_tensor * x) -> ggml_tensor * {
+        ggml_tensor * t = op->src[0] == x ? op->src[1] : op->src[0];
+        bool ok = t != x && op->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[0] == x->ne[0] &&
+                  (op->src[0] == x || ggml_are_same_shape(x, t));
+        for (int d = 1; d < 4; d++) {
+            ok = ok && (t->ne[d] == 1 || t->ne[d] == x->ne[d]);
+        }
+        return ok ? t : nullptr;
+    };
+    // dst may share memory with an input only element by element
+    const auto safe = [](const ggml_tensor * t, const ggml_tensor * dst) {
+        return !ggml_d3d12_ranges_overlap(t, dst) || (t->data == dst->data && ggml_are_same_shape(t, dst) && ggml_are_same_stride(t, dst));
+    };
+    ggml_tensor * w = operand(mul, norm);
+    if (norm->type != GGML_TYPE_F32 || norm->src[0]->type != GGML_TYPE_F32 || !w) {
+        return 0;
+    }
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
+        ggml_tensor * add = cgraph->nodes[i + 2];
+        ggml_tensor * b   = operand(add, mul);
+        if (b && safe(norm->src[0], add) && safe(w, add) && safe(b, add)) {
+            ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 3);
+            ggml_d3d12_norm(dev, norm->src[0], norm, add, w, b);
+            return 3;
+        }
+    }
+    if (!safe(norm->src[0], mul) || !safe(w, mul)) {
+        return 0;
+    }
+    ggml_d3d12_group_barrier(dev, cgraph->nodes + i, 2);
+    ggml_d3d12_norm(dev, norm->src[0], norm, mul, w);
+    return 2;
+}
+
+// MUL_MAT / MUL_MAT_ID with a weight scale (ggml_mul_mat_ext, ggml_mul_mat_id_ext; NVFP4 models): the product on its own, then dst *= scale.
+// The scale of src1 only matters to kernels that quantize src1 with it; ours do not, and dividing and multiplying by it cancel out.
+static bool ggml_d3d12_has_scale(const ggml_tensor * node) {
+    return ggml_get_src_scale(node, 0) != nullptr || ggml_get_src_scale(node, 1) != nullptr;
+}
+
+static void ggml_d3d12_encode_scaled_product(d3d12_device_ctx & dev, ggml_tensor * node) {
+    const bool    mmid  = node->op == GGML_OP_MUL_MAT_ID;
+    ggml_tensor * scale = mmid ? node->src[3] : node->src[2];
+
+    ggml_d3d12_group_barrier(dev, &node, 1);
+    if (!mmid && !ggml_d3d12_mul_mat_scalar_needed(node->src[0]) &&
+        (ggml_d3d12_use_tiled(dev, node->src[0], node->src[1], node) || ggml_d3d12_use_tiled_tail(dev, node->src[0], node->src[1], node))) {
+        ggml_d3d12_mul_mat_tiled(dev, node->src[0], node->src[1], node);
+    } else {
+        ggml_d3d12_encode_node(dev, node);
+    }
+    if (!scale) {
+        return;
+    }
+    // for the barrier: this step reads what the product wrote
+    ggml_tensor   step = *node;
+    ggml_tensor * ps   = &step;
+    step.src[0] = node;
+    step.src[1] = scale;
+    step.src[3] = nullptr;
+    if (!mmid) {
+        step.src[2] = nullptr;
+    }
+    ggml_d3d12_group_barrier(dev, &ps, 1);
+
+    std::vector<std::string> defines;
+    if (mmid) {
+        defines.push_back("MMID");
+    }
+    d3d12_pipeline & pipeline = ggml_d3d12_get_pipeline(dev, "mul_mat_scale", hlsl_mul_mat_scale, defines);
+
+    const ggml_tensor * ids = mmid ? node->src[2] : scale;
+    const d3d12_binding bd  = ggml_d3d12_bind_tensor(node);
+    const d3d12_binding bs  = ggml_d3d12_bind_tensor(scale);
+    const d3d12_binding bi  = ggml_d3d12_bind_tensor(ids);
+    const uint32_t      ne  = (uint32_t) ggml_nelements(node);
+
+    uint32_t s_ne[4], s_st[4];
+    for (int d = 0; d < 4; d++) {
+        s_ne[d] = (uint32_t) scale->ne[d];
+        s_st[d] = (uint32_t) (scale->nb[d] / sizeof(float));
+    }
+    if (mmid) {
+        const int64_t n_as   = node->src[0]->ne[2];
+        const bool    per_ch = scale->ne[0] == node->ne[0] && scale->ne[1] == n_as;
+        s_ne[0] = per_ch ? 1 : 0;
+        s_st[1] = per_ch ? s_st[1] : ggml_nelements(scale) == n_as ? s_st[0] : 0;
+    }
+    std::vector<uint32_t> params = {
+        bd.elem_offset, bs.elem_offset, bi.elem_offset,
+        ne, (uint32_t) node->ne[0], (uint32_t) node->ne[1], (uint32_t) node->ne[2],
+        (uint32_t) (node->nb[1] / sizeof(float)), (uint32_t) (node->nb[2] / sizeof(float)), (uint32_t) (node->nb[3] / sizeof(float)),
+        s_ne[0], s_ne[1], s_ne[2], s_ne[3], s_st[0], s_st[1], s_st[2], s_st[3],
+        (uint32_t) (ids->nb[0] / 4), (uint32_t) (ids->nb[1] / 4),
+    };
+    ggml_d3d12_dispatch(dev, pipeline, params, { bd.va, bs.va, bi.va }, CEIL_DIV(ne, (uint32_t) D3D12_WG_SIZE));
+}
+
 // encodes the node at index i, fused with following nodes when possible; returns the number of nodes consumed
 static int ggml_d3d12_encode_nodes(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
@@ -4678,6 +5852,9 @@ static int ggml_d3d12_encode_nodes(d3d12_device_ctx & dev, const ggml_cgraph * c
     // mixed token/embd input): its inputs were never set, so running it reads garbage (device hung on the R9700)
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 1;
+    }
+    if (!dev.gdn_skip.empty() && dev.gdn_skip.count(node)) {
+        return 1;   // exp1574: computed inside the GATED_DELTA_NET kernel
     }
     if (!ggml_is_empty(node)) {
         if (node->op == GGML_OP_ADD) {
@@ -4688,6 +5865,10 @@ static int ggml_d3d12_encode_nodes(d3d12_device_ctx & dev, const ggml_cgraph * c
             const int n2 = ggml_d3d12_encode_add_rms_norm(dev, cgraph, i);
             if (n2 > 0) {
                 return n2;
+            }
+            const int n3 = ggml_d3d12_encode_act_mul(dev, cgraph, i);
+            if (n3 > 0) {
+                return n3;
             }
         }
         if (node->op == GGML_OP_SOFT_MAX) {
@@ -4707,17 +5888,46 @@ static int ggml_d3d12_encode_nodes(d3d12_device_ctx & dev, const ggml_cgraph * c
             if (n > 0) {
                 return n;
             }
+            const int n2 = ggml_d3d12_encode_act_mul(dev, cgraph, i);
+            if (n2 > 0) {
+                return n2;
+            }
+        }
+        if (ggml_d3d12_has_scale(node)) {
+            ggml_d3d12_encode_scaled_product(dev, node);
+            return 1;
         }
         if (node->op == GGML_OP_MUL_MAT) {
             return ggml_d3d12_encode_mul_mat_group(dev, cgraph, i);
         }
+        if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_NORM) {
+            d3d12_tile_fuse fuse;
+            int             mm = 0;
+            if (const int n = ggml_d3d12_tiled_prenorm(dev, cgraph, i, fuse, mm)) {
+                ggml_d3d12_group_barrier(dev, cgraph->nodes + i, n);
+                ggml_d3d12_mul_mat_tiled(dev, cgraph->nodes[mm]->src[0], node->src[0], cgraph->nodes[mm], fuse);
+                return n;
+            }
+        }
         if (node->op == GGML_OP_RMS_NORM) {
             return ggml_d3d12_encode_rms_norm(dev, cgraph, i);
+        }
+        if (node->op == GGML_OP_NORM) {
+            const int n = ggml_d3d12_encode_layer_norm(dev, cgraph, i);
+            if (n > 0) {
+                return n;
+            }
         }
         if (node->op == GGML_OP_GATED_DELTA_NET) {
             const int n = ggml_d3d12_encode_gdn_cache(dev, cgraph, i);
             if (n > 0) {
                 return n;
+            }
+        }
+        if (node->op == GGML_OP_SSM_CONV) {
+            const auto plan = dev.conv_plan.find(node);
+            if (plan != dev.conv_plan.end()) {
+                return ggml_d3d12_encode_conv_state(dev, cgraph, i, plan->second);
             }
         }
         if (node->op == GGML_OP_SSM_CONV && !dev.no_fuse && ggml_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY })) {
@@ -4733,7 +5943,7 @@ static int ggml_d3d12_encode_nodes(d3d12_device_ctx & dev, const ggml_cgraph * c
     if (ggml_d3d12_is_noop(node)) {
         return 1;
     }
-    ggml_d3d12_group_barrier(dev, &node, 1);
+    ggml_d3d12_gdn_barrier(dev, &node, 1);
     ggml_d3d12_encode_node(dev, node);
     return 1;
 }
@@ -4785,7 +5995,7 @@ static void ggml_d3d12_encode_node(d3d12_device_ctx & dev, ggml_tensor * node) {
             ggml_d3d12_concat(dev, node->src[0], node->src[1], node);
             return;
         case GGML_OP_NORM:
-            ggml_d3d12_norm(dev, node->src[0], node);
+            ggml_d3d12_norm(dev, node->src[0], node, node);
             return;
         case GGML_OP_L2_NORM:
             ggml_d3d12_rms_norm(dev, node->src[0], node, node, nullptr);
@@ -5004,7 +6214,7 @@ static const char * ggml_backend_d3d12_name(ggml_backend_t backend) {
 static void ggml_d3d12_print_stats(d3d12_device_ctx & dev) {
     fprintf(stderr, "ggml_d3d12 stats [%s]: graphs %llu, nodes %llu, dispatches %llu, submits %llu (mid-graph flushes: "
                     "batch %llu, arena %llu) | graph_compute %.1f ms = encode %.1f (shader compile %.1f in %llu pipelines) + submit calls %.1f + fence wait %.1f (barriers %llu of %llu dispatches) | "
-                    "set_tensor %llu calls %.1f MB %.1f ms | get_tensor %llu calls %.1f MB %.1f ms\n",
+                    "set_tensor %llu calls %.1f MB %.1f ms | get_tensor %llu calls %.1f MB %.1f ms, %llu of them copied behind their graph\n",
             dev.name.c_str(), (unsigned long long) dev.n_graphs, (unsigned long long) dev.n_nodes,
             (unsigned long long) dev.n_dispatches, (unsigned long long) dev.n_submits,
             (unsigned long long) dev.n_flush_batch, (unsigned long long) dev.n_flush_arena,
@@ -5013,7 +6223,7 @@ static void ggml_d3d12_print_stats(d3d12_device_ctx & dev) {
             dev.t_graph_submit_us / 1000.0, dev.t_graph_wait_us / 1000.0,
             (unsigned long long) dev.n_barriers, (unsigned long long) dev.n_dispatches,
             (unsigned long long) dev.n_set_tensor, dev.bytes_set / 1e6, dev.t_set_us / 1000.0,
-            (unsigned long long) dev.n_get_tensor, dev.bytes_get / 1e6, dev.t_get_us / 1000.0);
+            (unsigned long long) dev.n_get_tensor, dev.bytes_get / 1e6, dev.t_get_us / 1000.0, (unsigned long long) dev.n_tail_hit);
     for (const auto & r : dev.rejected) {
         fprintf(stderr, "ggml_d3d12 rejected [%s]: %6llu x %s\n", dev.name.c_str(), (unsigned long long) r.second, r.first.c_str());
     }
@@ -5043,6 +6253,42 @@ static void ggml_backend_d3d12_free(ggml_backend_t backend) {
 
 static void ggml_backend_d3d12_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size);
 
+// exp1628: 0 = only the last graph node, as in exp411
+static bool ggml_d3d12_many_reads() {
+    static const char * e  = getenv("GGML_D3D12_MANY_READBACKS");
+    static const bool   on = getenv("GGML_D3D12_NO_TAIL_READBACK") == nullptr && (e ? atoi(e) != 0 : true);
+    return on;
+}
+
+// graphs of the same shape at the same place read back the same places; a wrong guess costs one copy, never a wrong value
+static uint64_t ggml_d3d12_graph_key(const ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes == 0) {
+        return 0;
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix((uint64_t) cgraph->n_nodes);
+    for (const ggml_tensor * t : { cgraph->nodes[0], cgraph->nodes[cgraph->n_nodes - 1] }) {
+        mix((uint64_t) (uintptr_t) t->buffer);
+        mix((uint64_t) (uintptr_t) t->data);
+        mix((uint64_t) t->op);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix((uint64_t) t->ne[i]);
+        }
+    }
+    return h ? h : 1;
+}
+
+// places copied behind the last graph that nobody read: not copied again
+static void ggml_d3d12_forget_unused(d3d12_device_ctx & dev) {
+    auto it = dev.graph_reads.find(dev.graph_key);
+    if (it == dev.graph_reads.end()) {
+        return;
+    }
+    auto & v = it->second;
+    v.erase(std::remove_if(v.begin(), v.end(), [](const d3d12_device_ctx::host_read & r) { return !r.used; }), v.end());
+}
+
 static ggml_status ggml_backend_d3d12_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     auto *             ctx = (ggml_backend_d3d12_context *) backend->context;
     d3d12_device_ctx & dev = *ctx->dev;
@@ -5067,10 +6313,13 @@ static ggml_status ggml_backend_d3d12_graph_compute(ggml_backend_t backend, stru
             dev.submit_batch = n_cols > 1 ? 16 : D3D12_DEFAULT_SUBMIT_BATCH;
         }
     }
+    ggml_d3d12_forget_unused(dev);
     dev.spec_valid = false;   // exp411: a copy of the last graph's output is stale from here on
     ggml_d3d12_begin(dev, true);
     dev.touched.clear();
     dev.group_first = 0;
+    ggml_d3d12_plan_gdn(dev, cgraph);
+    ggml_d3d12_plan_conv(dev, cgraph);
     if (dev.n_graphs < 4 || cgraph->n_nodes != dev.last_graph_nodes) {
         // a graph of a new shape: find the pipelines it needs first and compile the missing ones in parallel
         dev.collecting = true;
@@ -5086,7 +6335,21 @@ static ggml_status ggml_backend_d3d12_graph_compute(ggml_backend_t backend, stru
     }
     // exp411: when the last node holds what the host read last time, copy it behind this list (one wait for both)
     static const bool no_tail = getenv("GGML_D3D12_NO_TAIL_READBACK") != nullptr;
-    if (!no_tail && dev.want_res != nullptr && cgraph->n_nodes > 0) {
+    if (ggml_d3d12_many_reads()) {
+        dev.tail_reads.clear();
+        if (dev.graph_reads.size() > 1024) {
+            dev.graph_reads.clear();
+        }
+        dev.graph_key = ggml_d3d12_graph_key(cgraph);
+        auto it = dev.graph_reads.find(dev.graph_key);
+        if (it != dev.graph_reads.end()) {
+            dev.tail_reads = it->second;
+            dev.tail_ready = !dev.tail_reads.empty();
+            for (auto & r : dev.tail_reads) {
+                r.used = false;
+            }
+        }
+    } else if (!no_tail && dev.want_res != nullptr && cgraph->n_nodes > 0) {
         const ggml_tensor *   last = cgraph->nodes[cgraph->n_nodes - 1];
         ggml_backend_buffer_t buf  = last->view_src ? last->view_src->buffer : last->buffer;
         if (buf != nullptr && buf->iface.get_tensor == ggml_backend_d3d12_buffer_get_tensor) {
@@ -5108,6 +6371,20 @@ static ggml_status ggml_backend_d3d12_graph_compute(ggml_backend_t backend, stru
     return GGML_STATUS_SUCCESS;
 }
 
+// exp1566: called by the scheduler for every split before the graph is allocated
+static void ggml_backend_d3d12_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED(params);
+    auto * ctx = (ggml_backend_d3d12_context *) backend->context;
+    const d3d12_device_ctx & dev = *ctx->dev;
+    static const char * on_var = getenv("GGML_D3D12_HOIST");
+    const bool on = ggml_d3d12_switch(dev, on_var, GGML_D3D12_MTT_HOIST) != 0;
+    if (on && !ctx->dev->no_fuse) {
+        const int moved = ggml_d3d12_hoist_mul_mats(cgraph);
+        D3D12_LOG_DEBUG("graph_optimize: %d of %d nodes moved\n", moved, cgraph->n_nodes);
+        GGML_UNUSED(moved);
+    }
+}
+
 static ggml_backend_i ggml_backend_d3d12_i = {
     /* .get_name                = */ ggml_backend_d3d12_name,
     /* .free                    = */ ggml_backend_d3d12_free,
@@ -5124,7 +6401,7 @@ static ggml_backend_i ggml_backend_d3d12_i = {
     /* .graph_compute           = */ ggml_backend_d3d12_graph_compute,
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
-    /* .graph_optimize          = */ NULL,
+    /* .graph_optimize          = */ ggml_backend_d3d12_graph_optimize,
 };
 
 static ggml_guid_t ggml_backend_d3d12_guid(void) {
@@ -5146,6 +6423,9 @@ static void ggml_backend_d3d12_buffer_free_buffer(ggml_backend_buffer_t buffer) 
         }
         ctx->dev->spec_valid = false;   // exp411
         ctx->dev->want_res   = nullptr;
+        ctx->dev->graph_reads.clear();   // exp1628: they name the buffer that goes away
+        ctx->dev->tail_reads.clear();
+        ctx->dev->graph_key  = 0;
     }
     delete ctx;
 }
@@ -5247,7 +6527,33 @@ static void ggml_backend_d3d12_buffer_get_tensor(ggml_backend_buffer_t buffer, c
 
     const double t0         = ggml_d3d12_time_us();
     const size_t src_offset = ggml_d3d12_tensor_offset(tensor) + offset;
-    if (dev.spec_valid && ctx->res.get() == dev.spec_res && src_offset >= dev.spec_off &&
+    const bool   many       = ggml_d3d12_many_reads();
+    if (many && dev.graph_key != 0) {
+        auto & reads = dev.graph_reads[dev.graph_key];
+        for (size_t i = 0; i < reads.size(); i++) {
+            auto & r = reads[i];
+            if (r.res != ctx->res.get() || src_offset < r.off || src_offset + size > r.off + r.size) {
+                continue;
+            }
+            r.used = true;
+            if (!dev.spec_valid || i >= dev.tail_reads.size()) {
+                break;   // learned after this graph ran, or written since: read it the slow way
+            }
+            const size_t rel   = r.dst + src_offset - r.off;
+            void *       ptr   = nullptr;
+            D3D12_RANGE  range = { rel, rel + size };
+            ggml_d3d12_check(dev.readback_buf->Map(0, &range, &ptr), "ID3D12Resource::Map (readback, tail)");
+            memcpy(data, (const char *) ptr + rel, size);
+            D3D12_RANGE no_write = { 0, 0 };
+            dev.readback_buf->Unmap(0, &no_write);
+            dev.n_get_tensor++;
+            dev.n_tail_hit++;
+            dev.bytes_get += size;
+            dev.t_get_us += ggml_d3d12_time_us() - t0;
+            return;
+        }
+    }
+    if (!many && dev.spec_valid && ctx->res.get() == dev.spec_res && src_offset >= dev.spec_off &&
         src_offset + size <= dev.spec_off + dev.spec_size) {
         // exp411: this region was copied behind the graph list already
         const size_t rel   = src_offset - dev.spec_off;
@@ -5264,23 +6570,44 @@ static void ggml_backend_d3d12_buffer_get_tensor(ggml_backend_buffer_t buffer, c
         return;
     }
     // miss: the readback below overwrites readback_buf, and the next graphs copy this region behind their list
-    dev.spec_valid = false;
-    if (size <= (size_t) (16u << 20)) {
+    size_t dst0 = 0;   // exp1628: behind the copies of the graph's other reads, so that these stay valid
+    if (many) {
+        if (dev.graph_key != 0) {
+            auto & reads = dev.graph_reads[dev.graph_key];
+            size_t end   = 0;
+            bool   known = false;
+            for (const auto & r : reads) {
+                end   = std::max(end, (r.dst + r.size + 255) & ~(size_t) 255);
+                known = known || (r.res == ctx->res.get() && src_offset >= r.off && src_offset + size <= r.off + r.size);
+            }
+            if (!known && size <= (size_t) (16u << 20) && end + size <= (size_t) (32u << 20) && reads.size() < 16) {
+                reads.push_back({ ctx->res.get(), src_offset, size, end, true });
+            }
+        }
+        if (size <= (size_t) (32u << 20)) {
+            dst0 = 32u << 20;
+        } else {
+            dev.spec_valid = false;
+        }
+    } else {
+        dev.spec_valid = false;
+    }
+    if (!many && size <= (size_t) (16u << 20)) {
         dev.want_res  = ctx->res.get();
         dev.want_off  = src_offset;
         dev.want_size = size;
     }
     size_t       done       = 0;
     while (done < size) {
-        const size_t n = std::min(size - done, (size_t) D3D12_STAGING_SIZE);
+        const size_t n = std::min(size - done, (size_t) D3D12_STAGING_SIZE - dst0);
         ggml_d3d12_begin(dev, false);
-        dev.cmd_list->CopyBufferRegion(dev.readback_buf.get(), 0, ctx->res.get(), src_offset + done, n);
+        dev.cmd_list->CopyBufferRegion(dev.readback_buf.get(), dst0, ctx->res.get(), src_offset + done, n);
         ggml_d3d12_submit_and_wait(dev);
 
         void *      ptr   = nullptr;
-        D3D12_RANGE range = { 0, n };
+        D3D12_RANGE range = { dst0, dst0 + n };
         ggml_d3d12_check(dev.readback_buf->Map(0, &range, &ptr), "ID3D12Resource::Map (readback)");
-        memcpy((char *) data + done, ptr, n);
+        memcpy((char *) data + done, (const char *) ptr + dst0, n);
         D3D12_RANGE no_write = { 0, 0 };
         dev.readback_buf->Unmap(0, &no_write);
         done += n;
@@ -5436,6 +6763,16 @@ static bool ggml_backend_d3d12_device_supports_buft(ggml_backend_dev_t dev, ggml
     return buft->iface.get_name == ggml_backend_d3d12_buffer_type_get_name && buft->device == dev;
 }
 
+// weight scale of a product: full precision, f32 result. GGML_D3D12_NO_MM_SCALE=1 leaves such products to the CPU
+static bool ggml_d3d12_scale_ok(const ggml_tensor * op) {
+    static const bool no_scale = getenv("GGML_D3D12_NO_MM_SCALE") != nullptr;
+    const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (!scale && !ggml_get_src_scale(op, 1)) {
+        return true;
+    }
+    return !no_scale && op->type == GGML_TYPE_F32 && ggml_nelements(op) <= UINT32_MAX && (!scale || scale->type == GGML_TYPE_F32);
+}
+
 static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -5491,9 +6828,8 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
         case GGML_OP_MUL_MAT:
             {
-                // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
-                // have one) are not implemented
-                if (op->src[2] != nullptr || op->src[3] != nullptr) {
+                // weight / activation scales (ggml_mul_mat_ext: src[2] / src[3]; NVFP4 and F8_E4M3 always have one): exp1633
+                if (!ggml_d3d12_scale_ok(op)) {
                     return false;
                 }
                 if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
@@ -5647,8 +6983,7 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    ggml_nelements(op) <= UINT32_MAX;
         case GGML_OP_MUL_MAT_ID:
             {
-                // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
-                if (op->src[3] != nullptr || op->src[4] != nullptr) {
+                if (!ggml_d3d12_scale_ok(op)) {
                     return false;
                 }
                 if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
@@ -5674,9 +7009,17 @@ static bool ggml_d3d12_supports_op(d3d12_device_ctx * ctx, const ggml_tensor * o
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_GATED_DELTA_NET:
             {
-                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
-                if (ggml_get_op_params_i32(op, 1) != 0) {
-                    return false;
+                // replay of pending words (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): exp1622
+                static const bool no_replay = getenv("GGML_D3D12_NO_GDN_REPLAY") != nullptr;
+                if (op->src[6]) {
+                    for (int i = 6; i < 9; i++) {
+                        if (no_replay || op->src[i]->type != GGML_TYPE_F32 || op->src[i]->nb[0] != sizeof(float)) {
+                            return false;
+                        }
+                    }
+                    if (op->src[9]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
                 }
                 // f32 everywhere, rows of S_v (a multiple of 4, <= 512) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
@@ -6069,6 +7412,79 @@ static HMODULE ggml_d3d12_load_beside(const wchar_t * name) {
     return LoadLibraryW(name);
 }
 
+// exp1626: Shader Model 6.10 (matrix units) needs the D3D12Core.dll of Agility SDK 1.621 or newer. A DLL cannot name it for the whole process, but
+// it can make its own device with it: ID3D12SDKConfiguration1::CreateDeviceFactory (no developer mode needed). The interfaces are declared here
+// because older SDK headers do not have them.
+struct ggml_d3d12_sdk_config1 : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetSDKVersion(UINT version, LPCSTR path) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateDeviceFactory(UINT version, LPCSTR path, REFIID riid, void ** factory) = 0;
+    virtual void    STDMETHODCALLTYPE FreeUnusedSDKs() = 0;
+};
+struct ggml_d3d12_device_factory : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE InitializeFromGlobalState() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ApplyToGlobalState() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetFlags(UINT flags) = 0;
+    virtual UINT    STDMETHODCALLTYPE GetFlags() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetConfigurationInterface(REFCLSID clsid, REFIID iid, void ** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnableExperimentalFeatures(UINT n, const IID * ids, void * data, UINT * sizes) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateDevice(IUnknown * adapter, D3D_FEATURE_LEVEL level, REFIID riid, void ** device) = 0;
+};
+
+// null unless GGML_D3D12_MATRIX=1 and <folder of this DLL>\D3D12\D3D12Core.dll is there and works
+static ggml_d3d12_device_factory * ggml_d3d12_new_runtime() {
+    static ggml_d3d12_device_factory * factory = []() -> ggml_d3d12_device_factory * {
+        const char * env = getenv("GGML_D3D12_MATRIX");
+        if (!env || atoi(env) == 0) {
+            return nullptr;
+        }
+        HMODULE self = nullptr;
+        char    path[MAX_PATH];
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR) &ggml_d3d12_new_runtime, &self)) {
+            return nullptr;
+        }
+        const DWORD n = GetModuleFileNameA(self, path, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            return nullptr;
+        }
+        std::string dir = path;
+        dir = dir.substr(0, dir.find_last_of("\\/") + 1) + "D3D12\\";
+        if (GetFileAttributesA((dir + "D3D12Core.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            GGML_LOG_WARN("ggml_d3d12: GGML_D3D12_MATRIX: %sD3D12Core.dll not found, matrix units off\n", dir.c_str());
+            return nullptr;
+        }
+        static const GUID clsid_config = { 0x7cda6aca, 0xa03e, 0x49c8, { 0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce } };
+        static const GUID iid_config1  = { 0x8aaf9303, 0xad25, 0x48b9, { 0x9a, 0x57, 0xd9, 0xc3, 0x7e, 0x00, 0x9d, 0x9f } };
+        static const GUID iid_factory  = { 0x61f307d3, 0xd34e, 0x4e7c, { 0x83, 0x74, 0x3b, 0xa4, 0xde, 0x23, 0xcc, 0xcb } };
+        typedef HRESULT (WINAPI * get_interface_t)(REFCLSID, REFIID, void **);
+        auto get_interface = (get_interface_t) (void *) GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12GetInterface");
+        ggml_d3d12_sdk_config1 *    config = nullptr;
+        ggml_d3d12_device_factory * fac    = nullptr;
+        HRESULT hr = get_interface ? get_interface(clsid_config, iid_config1, (void **) &config) : E_NOINTERFACE;
+        if (SUCCEEDED(hr)) {
+            hr = config->CreateDeviceFactory(621, dir.c_str(), iid_factory, (void **) &fac);
+            config->Release();
+        }
+        if (FAILED(hr)) {
+            GGML_LOG_WARN("ggml_d3d12: GGML_D3D12_MATRIX: this Windows cannot load %sD3D12Core.dll (0x%08lx), matrix units off\n", dir.c_str(), (unsigned long) hr);
+            return nullptr;
+        }
+        return fac;
+    }();
+    return factory;
+}
+
+// does the driver multiply 64 x 32 by 32 x 32 values of F16 into F32 in a wave of 64 lanes?
+static bool ggml_d3d12_has_matrix(ID3D12Device * device, const d3d12_caps & caps) {
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = { (D3D_SHADER_MODEL) 0x6a };
+    if (!ggml_d3d12_new_runtime() || caps.wave_min > 64 || caps.wave_max < 64 || !caps.native_16bit ||
+        FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) || (int) sm.HighestShaderModel < 0x6a) {
+        return false;
+    }
+    // D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT: operation 1 = wave product; wave size, types of A, B and accumulator (7 = F16, 8 = F32), M, K, N, flags
+    struct { UINT op, wave, a, b, acc, m, k, n, flags, group_flags; } q = { 1, 64, 7, 7, 8, 64, 32, 32, 0, 0 };
+    return SUCCEEDED(device->CheckFeatureSupport((D3D12_FEATURE) 78, &q, sizeof(q))) && (q.flags & 1) != 0;
+}
+
 static bool ggml_d3d12_init_device(d3d12_device_ctx & dev, ggml_backend_dev_t ggml_dev) {
     HRESULT hr;
 
@@ -6101,6 +7517,10 @@ static bool ggml_d3d12_init_device(d3d12_device_ctx & dev, ggml_backend_dev_t gg
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
     if (SUCCEEDED(dev.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4)))) {
         dev.caps.native_16bit = o4.Native16BitShaderOpsSupported && dev.caps.shader_model >= D3D_SHADER_MODEL_6_2;
+    }
+    dev.caps.matrix = ggml_d3d12_has_matrix(dev.device.get(), dev.caps);
+    if (ggml_d3d12_new_runtime()) {
+        GGML_LOG_INFO("ggml_d3d12: %s: matrix units %s\n", dev.desc.c_str(), dev.caps.matrix ? "on" : "not offered by this driver");
     }
     D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
     if (SUCCEEDED(dev.device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)))) {
@@ -6430,7 +7850,13 @@ static void ggml_d3d12_enumerate(ggml_backend_d3d12_reg_context & reg_ctx, ggml_
             continue;
         }
         auto dev = std::make_shared<d3d12_device_ctx>();
-        const HRESULT hr_dev = D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev->device.put()));
+        HRESULT hr_dev = E_FAIL;
+        if (auto * runtime = ggml_d3d12_new_runtime()) {
+            hr_dev = runtime->CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev->device.put()));
+        }
+        if (FAILED(hr_dev)) {
+            hr_dev = D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev->device.put()));
+        }
         if (FAILED(hr_dev)) {
             if (verbose) {
                 GGML_LOG_INFO("ggml_d3d12: skipped %s - no D3D12 feature level 11_0 device (0x%08x)\n",
