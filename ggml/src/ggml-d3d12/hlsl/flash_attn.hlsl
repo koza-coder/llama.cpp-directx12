@@ -248,6 +248,18 @@ float4 load_v4(uint i) {
 
 #define NEG_INF_SCORE -3.4028235e38f
 
+// ONE_BLOCK (DECODE kernels only): all K/V entries are in one block and there is no sink, so pass 1 writes the finished row to dst and
+// there is no COMBINE dispatch. OUT_BASE(t) + 1 is the first value of output row t; a row with every entry masked is 0.
+#if defined(ONE_BLOCK)
+#define OUT_BUF dst
+#define OUT_BASE(t) (offset_dst + (row0 + (t)) * DV - 1u)
+#define STORE_LSE(t, v)
+#else
+#define OUT_BUF tmp
+#define OUT_BASE(t) (((t) * n_blocks + b) * (DV + 1))
+#define STORE_LSE(t, v) STORE_F32(tmp, OUT_BASE(t), v)
+#endif
+
 #if !defined(DECODE)
 [numthreads(WG_SIZE, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -525,9 +537,17 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     GroupMemoryBarrierWithGroupSync();
     if (vis_sh == 0) {
         // block fully masked for every row of the tile
-        if (tid < NR) {
-            STORE_F32(tmp, ((t_first + (tid / GQ) * n_head + (tid % GQ)) * n_blocks + b) * (DV + 1), NEG_INF_SCORE);
+#if defined(ONE_BLOCK)
+        [unroll] for (uint rz = 0; rz < NR; rz++) {
+            for (uint dz = tid; dz < DV; dz += WG_SIZE) {
+                STORE_F32(dst, OUT_BASE(t_first + (rz / GQ) * n_head + (rz % GQ)) + 1 + dz, 0.0f);
+            }
         }
+#else
+        if (tid < NR) {
+            STORE_LSE(t_first + (tid / GQ) * n_head + (tid % GQ), NEG_INF_SCORE);
+        }
+#endif
         return;
     }
 
@@ -620,7 +640,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
                 Mr = M[rb];
             }
         }
-        STORE_F32(tmp, ((t_first + (tid / GQ) * n_head + (tid % GQ)) * n_blocks + b) * (DV + 1), Sr == 0.0f ? NEG_INF_SCORE : Mr + log(Sr));
+        STORE_LSE(t_first + (tid / GQ) * n_head + (tid % GQ), Sr == 0.0f ? NEG_INF_SCORE : Mr + log(Sr));
     }
     const uint jn = min(blk_size, n_kv - b * blk_size);
     // thread tid owns 4 consecutive output elements per step, for every row of the tile
@@ -649,13 +669,18 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
         }
         [unroll] for (uint rf = 0; rf < NR; rf++) {
+#if defined(ONE_BLOCK)
+            {
+                const float4 o   = acc[rf] / (S[rf] == 0.0f ? 1.0f : S[rf]);
+#else
             if (S[rf] != 0.0f) {
-                const uint  base = ((t_first + (rf / GQ) * n_head + (rf % GQ)) * n_blocks + b) * (DV + 1);
                 const float4 o   = acc[rf] / S[rf];
-                STORE_F32(tmp, base + 1 + 4 * d4, o.x);
-                STORE_F32(tmp, base + 2 + 4 * d4, o.y);
-                STORE_F32(tmp, base + 3 + 4 * d4, o.z);
-                STORE_F32(tmp, base + 4 + 4 * d4, o.w);
+#endif
+                const uint  base = OUT_BASE(t_first + (rf / GQ) * n_head + (rf % GQ));
+                STORE_F32(OUT_BUF, base + 1 + 4 * d4, o.x);
+                STORE_F32(OUT_BUF, base + 2 + 4 * d4, o.y);
+                STORE_F32(OUT_BUF, base + 3 + 4 * d4, o.z);
+                STORE_F32(OUT_BUF, base + 4 + 4 * d4, o.w);
             }
         }
     }
@@ -705,9 +730,15 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     GroupMemoryBarrierWithGroupSync();
     if (vis_sh == 0) {
         // block fully masked for every head of the group
-        if (tid < GQ) {
-            STORE_F32(tmp, ((t0 + tid) * n_blocks + b) * (DV + 1), NEG_INF_SCORE);
+#if defined(ONE_BLOCK)
+        for (uint dz = tid; dz < GQ * DV; dz += WG_SIZE) {   // the GQ rows follow each other in dst
+            STORE_F32(dst, OUT_BASE(t0) + 1 + dz, 0.0f);
         }
+#else
+        if (tid < GQ) {
+            STORE_LSE(t0 + tid, NEG_INF_SCORE);
+        }
+#endif
         return;
     }
 
@@ -790,7 +821,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
     if (tid == 0) {
         [unroll] for (uint ga = 0; ga < GQ; ga++) {
-            STORE_F32(tmp, ((t0 + ga) * n_blocks + b) * (DV + 1), S[ga] == 0.0f ? NEG_INF_SCORE : M[ga] + log(S[ga]));
+            STORE_LSE(t0 + ga, S[ga] == 0.0f ? NEG_INF_SCORE : M[ga] + log(S[ga]));
         }
     }
     const uint jn = min(blk_size, n_kv - b * blk_size);
@@ -820,13 +851,18 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
         }
         [unroll] for (uint ge = 0; ge < GQ; ge++) {
+#if defined(ONE_BLOCK)
+            {
+                const float4 o   = acc[ge] / (S[ge] == 0.0f ? 1.0f : S[ge]);
+#else
             if (S[ge] != 0.0f) {
-                const uint  base = ((t0 + ge) * n_blocks + b) * (DV + 1);
                 const float4 o   = acc[ge] / S[ge];
-                STORE_F32(tmp, base + 1 + 4 * d4, o.x);
-                STORE_F32(tmp, base + 2 + 4 * d4, o.y);
-                STORE_F32(tmp, base + 3 + 4 * d4, o.z);
-                STORE_F32(tmp, base + 4 + 4 * d4, o.w);
+#endif
+                const uint  base = OUT_BASE(t0 + ge);
+                STORE_F32(OUT_BUF, base + 1 + 4 * d4, o.x);
+                STORE_F32(OUT_BUF, base + 2 + 4 * d4, o.y);
+                STORE_F32(OUT_BUF, base + 3 + 4 * d4, o.z);
+                STORE_F32(OUT_BUF, base + 4 + 4 * d4, o.w);
             }
         }
     }
@@ -921,17 +957,21 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
     const float S = red_sh[0];
 
-    const uint base = (t * n_blocks + b) * (DV + 1);
+    const uint base = OUT_BASE(t);
+#if defined(ONE_BLOCK)
+    const float inv = S == 0.0f ? 0.0f : 1.0f / S;
+#else
     if (S == 0.0f) {
         if (tid == 0) {
-            STORE_F32(tmp, base, NEG_INF_SCORE);
+            STORE_LSE(t, NEG_INF_SCORE);
         }
         return;
     }
     if (tid == 0) {
-        STORE_F32(tmp, base, M + log(S));
+        STORE_LSE(t, M + log(S));
     }
     const float inv = 1.0f / S;
+#endif
     const uint  jn  = min(blk_size, n_kv - b * blk_size);
     // thread tid owns 4 consecutive output elements per step
     for (uint d4 = tid; d4 < DV / 4; d4 += WG_SIZE) {
@@ -948,10 +988,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
         }
         acc *= inv;
-        STORE_F32(tmp, base + 1 + 4 * d4, acc.x);
-        STORE_F32(tmp, base + 2 + 4 * d4, acc.y);
-        STORE_F32(tmp, base + 3 + 4 * d4, acc.z);
-        STORE_F32(tmp, base + 4 + 4 * d4, acc.w);
+        STORE_F32(OUT_BUF, base + 1 + 4 * d4, acc.x);
+        STORE_F32(OUT_BUF, base + 2 + 4 * d4, acc.y);
+        STORE_F32(OUT_BUF, base + 3 + 4 * d4, acc.z);
+        STORE_F32(OUT_BUF, base + 4 + 4 * d4, acc.w);
     }
 }
 #endif

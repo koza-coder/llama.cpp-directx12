@@ -16,6 +16,10 @@ RWByteAddressBuffer wgt : register(u2);
 RWByteAddressBuffer addb : register(u3);
 RWByteAddressBuffer sum_out : register(u4);
 #endif
+// GATE_SILU (with FUSE_MUL, without FUSE_ADD, exp1574): dst *= silu(gate), gate has the shape of dst
+#if defined(GATE_SILU)
+RWByteAddressBuffer gate : register(u3);
+#endif
 
 cbuffer Params : register(b0) {
     uint offset_src;
@@ -51,6 +55,12 @@ cbuffer Params : register(b0) {
     // fused ADD (zeros when not fused)
     uint offset_addb;
     uint offset_sum;
+#if defined(GATE_SILU)
+    uint offset_gate;
+    uint gate_s1;
+    uint gate_s2;
+    uint gate_s3;
+#endif
 
     uint nwg_x;
 };
@@ -109,6 +119,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #endif
 #if defined(FUSE_MUL)
         v *= LOAD_F32(wgt, w_row + c);
+#endif
+#if defined(GATE_SILU)
+        const float z = LOAD_F32(gate, offset_gate + i3 * gate_s3 + i2 * gate_s2 + i1 * gate_s1 + c);
+        v *= z / (1.0f + exp(-z));
 #endif
         STORE_F32(dst, dst_row + c, v);
     }

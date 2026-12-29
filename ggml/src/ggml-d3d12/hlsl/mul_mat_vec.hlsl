@@ -20,7 +20,11 @@
 
 #define ROWS (WG_SIZE / TPR)
 #if defined(SPLIT_S)
+#if defined(FUSE_GLU)
+#define ROW_SPAN 16                // exp1564: row r = 0 is the gate matrix, r = 1 the up matrix
+#else
 #define ROW_SPAN (16 * SPLIT_M)   // exp1536
+#endif
 #elif defined(RPT2)
 #define ROW_SPAN (2 * ROWS)   // exp861: each thread also computes row + ROWS
 #else
@@ -29,7 +33,17 @@
 
 RWByteAddressBuffer src1   : register(u0);
 RWByteAddressBuffer src0_0 : register(u1);
+#if defined(FUSE_NORM)
+// exp1577 (idea: gr.cu of Strata): the group that finishes last (counted in tickets) runs the RMS_NORM + MUL that follows. Matrix 1 is unused
+// then, its parameters carry: offset_src0_1 = weight, offset_dst_1 = result, m_1 = ticket slot, stride_01_1 = eps (float bits)
+globallycoherent RWByteAddressBuffer dst_0 : register(u2);
+RWByteAddressBuffer norm_w   : register(u4);
+RWByteAddressBuffer norm_out : register(u5);
+globallycoherent RWByteAddressBuffer tickets : register(u6);
+groupshared uint split_last;
+#else
 RWByteAddressBuffer dst_0  : register(u2);
+#endif
 RWByteAddressBuffer add_0  : register(u3);
 #if defined(MMID)
 // MUL_MAT_ID: one expert matrix per id, N_MATS is always 1 and the add slot is unused
@@ -91,7 +105,12 @@ cbuffer Params : register(b0) {
 };
 
 #if defined(SPLIT_S)
-groupshared float split_part[SPLIT_M * WG_SIZE];
+#if defined(SPLIT_NC)
+#define SPLIT_NE (SPLIT_NC * SPLIT_M)   // exp1572: value c * SPLIT_M + r = column c of row r
+#else
+#define SPLIT_NE SPLIT_M
+#endif
+groupshared float split_part[SPLIT_NE * WG_SIZE];
 #elif TPR > 1
 groupshared float partial[MAX_COLS][WG_SIZE];
 #if defined(RPT2)
@@ -131,42 +150,29 @@ float load_src1(uint i) {
 // shifted (shifts are slow on the MTT S80): one sum per byte position, scaled once at the end.
 static const uint4  SPLIT_B  = uint4(1u, 0x100u, 0x10000u, 0x1000000u);
 static const float4 SPLIT_P0 = float4(1.0f, 1.0f / 256.0f, 1.0f / 65536.0f, 1.0f / 16777216.0f);
+#define SPLIT_X8 0x80808080u   // exp1608: signed bytes of Q8_0 as 0..255, value + 128
 // sum of the masked bits (mask = same bits in all 4 bytes) of 16 bytes times 16 values, one sum per byte position
 float4 split_sum(uint4 q, uint mask, float4 y[4]) {
     const uint4 m = SPLIT_B * mask;
     return (float4) (q.xxxx & m) * y[0] + (float4) (q.yyyy & m) * y[1] + (float4) (q.zzzz & m) * y[2] + (float4) (q.wwww & m) * y[3];
 }
-void split_dot(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint pc, uint y_base, inout float acc[SPLIT_M]) {
-    uint r, j;
+// one row: 32 weights of block u times the 32 src1 values ya, yc (sy0, sy1 = their sums)
+float split_row(RWByteAddressBuffer src0, uint row_b, uint u, uint pc, float4 ya[4], float4 yc[4], float sy0, float sy1) {
+    const uint blk = u / 8;
 #if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
     const uint  pp = pc / 2, bs = 16 * (pp & 1u);
     const bool  hi = pp >= 2;
     const uint  m6 = hi ? 0xC0u : 0x3Fu, m4 = hi ? 0xFu : 0u;
     const float f6 = hi ? 0.25f : 1.0f;
-    const uint  o0 = 64 * pp + 16 * (pc % 2), o1 = o0 + 32;          // the first of the two groups of 16 values
 #elif defined(SRC0_Q6_K)
     const uint  h16 = pc & 1u, pl = (pc >> 1) & 1u, hf = pc >> 2;    // 16 of the 32 l, ql plane, half of the block
-    const uint  o0 = 128 * hf + 32 * pl + 16 * h16, o1 = o0 + 64;
-#else
-    const uint  o0 = 32 * pc, o1 = o0 + 16;
 #endif
-    for (uint u = wv * 8 + pc; u < k / 32; u += 8 * SPLIT_S) {
-        const uint blk = u / 8, y0 = (y_base + blk * 256 + o0) * 4, y1 = (y_base + blk * 256 + o1) * 4;
-        float4 ya[4], yc[4];
-        float  sy0 = 0.0f, sy1 = 0.0f;
-        [unroll] for (j = 0; j < 4; j++) {
-            ya[j] = asfloat(src1.Load4(y0 + 16 * j));
-            yc[j] = asfloat(src1.Load4(y1 + 16 * j));
-            sy0 += dot(ya[j], 1.0f);
-            sy1 += dot(yc[j], 1.0f);
-        }
-        [unroll] for (r = 0; r < SPLIT_M; r++) {
 #if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
 #if defined(SRC0_Q4_K)
-            const uint  base = (row_base[r] + blk) * 144;
+            const uint  base = (row_b + blk) * 144;
             const uint4 hd = src0.Load4(base), q = src0.Load4(base + 16 + 16 * pc);
 #else
-            const uint  base = (row_base[r] + blk) * 176;
+            const uint  base = (row_b + blk) * 176;
             const uint4 hd = src0.Load4(base), q = src0.Load4(base + 48 + 16 * pc), h = src0.Load4(base + 16 + 16 * (pc % 2));
 #endif
             // the 6-bit scales and mins of the two sub-blocks 2 * pp and 2 * pp + 1
@@ -181,9 +187,9 @@ void split_dot(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint p
             q0 += dot(split_sum(h, 1u << (2 * pp), ya), SPLIT_P0) * (16.0f / (float) (1u << (2 * pp)));
             q1 += dot(split_sum(h, 2u << (2 * pp), yc), SPLIT_P0) * (8.0f / (float) (1u << (2 * pp)));
 #endif
-            acc[r] += f16tof32(hd.x & 0xFFFFu) * (sc0 * q0 + sc1 * q1) - f16tof32(hd.x >> 16) * (mn0 * sy0 + mn1 * sy1);
+            return f16tof32(hd.x & 0xFFFFu) * (sc0 * q0 + sc1 * q1) - f16tof32(hd.x >> 16) * (mn0 * sy0 + mn1 * sy1);
 #elif defined(SRC0_Q6_K)
-            const uint  base = (row_base[r] + blk) * 210;
+            const uint  base = (row_b + blk) * 210;
             const bool  ph = (base & 2u) != 0;   // blocks start on 2 bytes; all windows share the phase
             const uint  aq = (base + 64 * hf + 32 * pl + 16 * h16) & ~3u, ah = (base + 128 + 32 * hf + 16 * h16) & ~3u;
             uint4 q = src0.Load4(aq), h = src0.Load4(ah);
@@ -203,18 +209,364 @@ void split_dot(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint p
             const float q0 = dot(split_sum(q, 0x0Fu, ya), SPLIT_P0) + dot(split_sum(h, 3u << (2 * pl), ya), SPLIT_P0) * fh - 32.0f * sy0;
             const float q1 = (dot(split_sum(q, 0xF0u, yc), SPLIT_P0) + dot(split_sum(h, 0x30u << (2 * pl), yc), SPLIT_P0) * fh) / 16.0f - 32.0f * sy1;
             const uint  is = 2 * pl + h16;
-            acc[r] += f16tof32(dbits) * ((float) sbyte_of(s0, is) * q0 + (float) sbyte_of(s1, is) * q1);
+            return f16tof32(dbits) * ((float) sbyte_of(s0, is) * q0 + (float) sbyte_of(s1, is) * q1);
+#elif defined(SRC0_Q8_0)
+            const uint  base = (row_b + u) * 34, a0 = base & ~3u;
+            const uint4 w = src0.Load4(a0), x = src0.Load4(a0 + 16), n0 = uint4(w.yzw, x.x), n1 = uint4(x.yzw, src0.Load(a0 + 32));
+            const bool  odd = (base & 2u) != 0;
+            const uint4 q = odd ? n0 : ((w >> 16) | (n0 << 16)), h = odd ? n1 : ((x >> 16) | (n1 << 16));
+            const float d = f16tof32(odd ? (w.x >> 16) : (w.x & 0xFFFFu));
+            return d * (dot(split_sum(q ^ SPLIT_X8, 0xFFu, ya), SPLIT_P0) + dot(split_sum(h ^ SPLIT_X8, 0xFFu, yc), SPLIT_P0) - 128.0f * (sy0 + sy1));
 #else   // Q4_0
-            const uint  base = (row_base[r] + u) * 18, a0 = base & ~3u;
+            const uint  base = (row_b + u) * 18, a0 = base & ~3u;
             const uint4 w = src0.Load4(a0), n = uint4(w.yzw, src0.Load(a0 + 16));
             const bool  odd = (base & 2u) != 0;
             const uint4 q = odd ? n : ((w >> 16) | (n << 16));
             const float d = f16tof32(odd ? (w.x >> 16) : (w.x & 0xFFFFu));
-            acc[r] += d * (dot(split_sum(q, 0x0Fu, ya), SPLIT_P0) + dot(split_sum(q, 0xF0u, yc), SPLIT_P0) / 16.0f - 8.0f * (sy0 + sy1));
+            return d * (dot(split_sum(q, 0x0Fu, ya), SPLIT_P0) + dot(split_sum(q, 0xF0u, yc), SPLIT_P0) / 16.0f - 8.0f * (sy0 + sy1));
 #endif
+}
+void split_dot(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint pc, uint y_base, inout float acc[SPLIT_M]) {
+    uint r, j;
+    // the two groups of 16 values of this thread
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    const uint o0 = 64 * (pc / 2) + 16 * (pc % 2), o1 = o0 + 32;
+#elif defined(SRC0_Q6_K)
+    const uint o0 = 128 * (pc >> 2) + 32 * ((pc >> 1) & 1u) + 16 * (pc & 1u), o1 = o0 + 64;
+#else
+    const uint o0 = 32 * pc, o1 = o0 + 16;
+#endif
+    for (uint u = wv * 8 + pc; u < k / 32; u += 8 * SPLIT_S) {
+        const uint blk = u / 8, y0 = (y_base + blk * 256 + o0) * 4, y1 = (y_base + blk * 256 + o1) * 4;
+        float4 ya[4], yc[4];
+        float  sy0 = 0.0f, sy1 = 0.0f;
+        [unroll] for (j = 0; j < 4; j++) {
+            ya[j] = asfloat(src1.Load4(y0 + 16 * j));
+            yc[j] = asfloat(src1.Load4(y1 + 16 * j));
+            sy0 += dot(ya[j], 1.0f);
+            sy1 += dot(yc[j], 1.0f);
+        }
+#if defined(FUSE_GLU)
+        acc[0] += split_row(src0_0, row_base[0], u, pc, ya, yc, sy0, sy1);
+        acc[1] += split_row(src0_1, row_base[1], u, pc, ya, yc, sy0, sy1);
+#else
+        [unroll] for (r = 0; r < SPLIT_M; r++) { acc[r] += split_row(src0, row_base[r], u, pc, ya, yc, sy0, sy1); }
+#endif
+    }
+}
+#if defined(SPLIT_NC)
+// exp1572: 2..8 columns. The 32 weights of block u, unpacked once: value i of the two groups of 16 is d[i / 4], scale and offset included
+void split_unpack(RWByteAddressBuffer src0, uint row_b, uint u, uint pc, out float4 d[8]) {
+    const uint blk = u / 8;
+    uint4  q, h = 0;
+    uint   h0 = 0, h1 = 0;                    // masks of the extra bits, as in split_row
+    float  s0, s1, m0, m1, f0 = 0.0f, f1 = 0.0f;
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    const uint  pp = pc / 2, bs = 16 * (pp & 1u);
+    const bool  hi = pp >= 2;
+    const uint  m6 = hi ? 0xC0u : 0x3Fu, m4 = hi ? 0xFu : 0u;
+    const float f6 = hi ? 0.25f : 1.0f;
+#if defined(SRC0_Q4_K)
+    const uint  base = (row_b + blk) * 144;
+    q = src0.Load4(base + 16 + 16 * pc);
+#else
+    const uint  base = (row_b + blk) * 176;
+    q  = src0.Load4(base + 48 + 16 * pc);
+    h  = src0.Load4(base + 16 + 16 * (pc % 2));
+    h0 = 1u << (2 * pp);
+    h1 = 2u << (2 * pp);
+    f0 = 16.0f / (float) h0;
+    f1 = 256.0f / (float) h1;
+#endif
+    const uint4 hd = src0.Load4(base);
+    const uint  hy = hd.y >> bs, hz = hd.z >> bs, hw = hd.w >> bs;
+    const float ds = f16tof32(hd.x & 0xFFFFu), dm = f16tof32(hd.x >> 16);
+    s0 = ds * ((float) (hy & m6) * f6 + (float) (hw & m4));
+    s1 = ds * ((float) (hy & (m6 << 8)) * f6 + (float) (hw & (m4 << 8))) / 256.0f;
+    m0 = dm * ((float) (hz & m6) * f6 + (float) (hw & (m4 << 4)) / 16.0f);
+    m1 = dm * ((float) (hz & (m6 << 8)) * f6 + (float) (hw & (m4 << 12)) / 16.0f) / 256.0f;
+#elif defined(SRC0_Q6_K)
+    const uint  h16 = pc & 1u, pl = (pc >> 1) & 1u, hf = pc >> 2;
+    const uint  base = (row_b + blk) * 210;
+    const bool  ph = (base & 2u) != 0;
+    const uint  aq = (base + 64 * hf + 32 * pl + 16 * h16) & ~3u, ah = (base + 128 + 32 * hf + 16 * h16) & ~3u;
+    q = src0.Load4(aq);
+    h = src0.Load4(ah);
+    const uint q4 = src0.Load(aq + 16), h4 = src0.Load(ah + 16);
+    const uint3 ws = src0.Load3((base + 192 + 8 * hf) & ~3u);
+    uint c0 = ws.x, c1 = ws.y;
+    if (ph) {
+        q  = (q >> 16) | (uint4(q.yzw, q4) << 16);
+        h  = (h >> 16) | (uint4(h.yzw, h4) << 16);
+        c0 = (ws.x >> 16) | (ws.y << 16);
+        c1 = (ws.y >> 16) | (ws.z << 16);
+    }
+    uint dbits;
+    LOAD_U16_UNALIGNED(src0, base + 208, dbits);
+    h0 = 3u << (2 * pl);
+    h1 = 0x30u << (2 * pl);
+    f0 = f1 = 16.0f / (float) (1u << (2 * pl));
+    const uint  is = 2 * pl + h16;
+    const float ds = f16tof32(dbits);
+    s0 = ds * (float) sbyte_of(c0, is);
+    s1 = ds * (float) sbyte_of(c1, is);
+    m0 = 32.0f * s0;
+    m1 = 32.0f * s1;
+#elif defined(SRC0_Q8_0)
+    const uint  base = (row_b + u) * 34, a0 = base & ~3u;
+    const uint4 w = src0.Load4(a0), x = src0.Load4(a0 + 16), n0 = uint4(w.yzw, x.x), n1 = uint4(x.yzw, src0.Load(a0 + 32));
+    const bool  odd = (base & 2u) != 0;
+    q  = odd ? n0 : ((w >> 16) | (n0 << 16));
+    h  = odd ? n1 : ((x >> 16) | (n1 << 16));
+    s0 = s1 = f16tof32(odd ? (w.x >> 16) : (w.x & 0xFFFFu));
+    m0 = m1 = 128.0f * s0;
+#else   // Q4_0
+    const uint  base = (row_b + u) * 18, a0 = base & ~3u;
+    const uint4 w = src0.Load4(a0), n4 = uint4(w.yzw, src0.Load(a0 + 16));
+    const bool  odd = (base & 2u) != 0;
+    q  = odd ? n4 : ((w >> 16) | (n4 << 16));
+    s0 = s1 = f16tof32(odd ? (w.x >> 16) : (w.x & 0xFFFFu));
+    m0 = m1 = 8.0f * s0;
+#endif
+    const float4 p0 = SPLIT_P0 * s0, p1 = SPLIT_P0 * (s1 / 16.0f);
+    [unroll] for (uint i = 0; i < 4; i++) {
+#if defined(SRC0_Q8_0)
+        d[i]     = (float4) ((q[i] ^ SPLIT_X8) & (SPLIT_B * 0xFFu)) * p0 - m0;
+        d[4 + i] = (float4) ((h[i] ^ SPLIT_X8) & (SPLIT_B * 0xFFu)) * p0 - m1;
+#elif defined(SRC0_Q5_K) || defined(SRC0_Q6_K)
+        d[i]     = ((float4) (q[i] & (SPLIT_B * 0x0Fu)) + (float4) (h[i] & (SPLIT_B * h0)) * f0) * p0 - m0;
+        d[4 + i] = ((float4) (q[i] & (SPLIT_B * 0xF0u)) + (float4) (h[i] & (SPLIT_B * h1)) * f1) * p1 - m1;
+#else
+        d[i]     = (float4) (q[i] & (SPLIT_B * 0x0Fu)) * p0 - m0;
+        d[4 + i] = (float4) (q[i] & (SPLIT_B * 0xF0u)) * p1 - m1;
+#endif
+    }
+}
+void split_dot_nc(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint pc, uint y_base, inout float acc[SPLIT_NE]) {
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    const uint o0 = 64 * (pc / 2) + 16 * (pc % 2), o1 = o0 + 32;
+#elif defined(SRC0_Q6_K)
+    const uint o0 = 128 * (pc >> 2) + 32 * ((pc >> 1) & 1u) + 16 * (pc & 1u), o1 = o0 + 64;
+#else
+    const uint o0 = 32 * pc, o1 = o0 + 16;
+#endif
+    for (uint u = wv * 8 + pc; u < k / 32; u += 8 * SPLIT_S) {
+        const uint y0 = (y_base + (u / 8) * 256 + o0) * 4, y1 = (y_base + (u / 8) * 256 + o1) * 4;
+        float4 d[SPLIT_M][8];
+        uint   r;
+#if defined(FUSE_GLU)
+        split_unpack(src0_0, row_base[0], u, pc, d[0]);
+        split_unpack(src0_1, row_base[1], u, pc, d[1]);
+#else
+        [unroll] for (r = 0; r < SPLIT_M; r++) { split_unpack(src0, row_base[r], u, pc, d[r]); }
+#endif
+        [unroll] for (uint c = 0; c < SPLIT_NC; c++) {
+            [unroll] for (uint j = 0; j < 4; j++) {
+                const float4 ya = asfloat(src1.Load4(y0 + c * stride_11 * 4 + 16 * j)), yc = asfloat(src1.Load4(y1 + c * stride_11 * 4 + 16 * j));
+                [unroll] for (r = 0; r < SPLIT_M; r++) { acc[c * SPLIT_M + r] += dot(d[r][j], ya) + dot(d[r][4 + j], yc); }
+            }
         }
     }
 }
+#define split_dot split_dot_nc
+#endif
+#if defined(SPLIT_NOSH)
+// exp1573: no shifts per block. SPLIT_NW words hold the 16 weight bytes; the bytes in front of and behind them meet a zero in src1.
+#if defined(SRC0_Q4_0) || defined(SRC0_Q6_K) || defined(SRC0_Q8_0)
+#define SPLIT_NW 5
+#else
+#define SPLIT_NW 4
+#endif
+// the 16 values y in the order of the bytes of the SPLIT_NW words; the phase is the same for all blocks and stored rows of a thread
+void split_place(uint row_b, uint u, float4 y[4], out float4 z[SPLIT_NW]) {
+    uint i;
+#if SPLIT_NW == 5
+#if defined(SRC0_Q4_0) || defined(SRC0_Q8_0)
+    const bool   mid = ((row_b + u) & 1u) == 0;       // the first word holds the scale and 2 weight bytes, else the scale only
+    const float4 a[5] = { (float4) 0.0f, y[0], y[1], y[2], y[3] };
+#else
+    const bool   mid = ((row_b + u / 8) & 1u) != 0;
+    const float4 a[5] = { y[0], y[1], y[2], y[3], (float4) 0.0f };
+#endif
+    const float4 b[5] = { float4(0.0f, 0.0f, y[0].xy), float4(y[0].zw, y[1].xy), float4(y[1].zw, y[2].xy), float4(y[2].zw, y[3].xy), float4(y[3].zw, 0.0f, 0.0f) };
+    [unroll] for (i = 0; i < 5; i++) { z[i] = mid ? b[i] : a[i]; }
+#else
+    [unroll] for (i = 0; i < 4; i++) { z[i] = y[i]; }
+#endif
+}
+// words q (4 bits) and h (extra bits, masks h0 h1, factors f0 f1) of block u; weight = s * bits - m for the two groups of 16
+void split_parts(RWByteAddressBuffer src0, uint row_b, uint u, uint pc, out uint q[SPLIT_NW], out uint h[SPLIT_NW], out uint h0, out uint h1, out float f0, out float f1,
+                 out float s0, out float s1, out float m0, out float m1) {
+    const uint blk = u / 8;
+    uint4 w, x = 0;
+    uint  i;
+    h0 = h1 = 0; f0 = f1 = 0.0f;
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    const uint  pp = pc / 2, bs = 16 * (pp & 1u);
+    const bool  hi = pp >= 2;
+    const uint  m6 = (hi ? 0xC0u : 0x3Fu) << bs, m4 = (hi ? 0xFu : 0u) << bs;
+    const float g4 = (bs != 0 ? 1.0f / 65536.0f : 1.0f), g6 = hi ? 0.25f * g4 : g4;
+#if defined(SRC0_Q4_K)
+    const uint  base = (row_b + blk) * 144;
+    w = src0.Load4(base + 16 + 16 * pc);
+#else
+    const uint  base = (row_b + blk) * 176;
+    w  = src0.Load4(base + 48 + 16 * pc);
+    x  = src0.Load4(base + 16 + 16 * (pc % 2));
+    h0 = 1u << (2 * pp);
+    h1 = 2u << (2 * pp);
+    f0 = 16.0f / (float) h0;
+    f1 = 256.0f / (float) h1;
+#endif
+    const uint4 hd = src0.Load4(base);
+    const float ds = f16tof32(hd.x), dm = f16tof32(hd.x >> 16);
+    s0 = ds * ((float) (hd.y & m6) * g6 + (float) (hd.w & m4) * g4);
+    s1 = ds * ((float) (hd.y & (m6 << 8)) * g6 + (float) (hd.w & (m4 << 8)) * g4) / 256.0f;
+    m0 = dm * ((float) (hd.z & m6) * g6 + (float) (hd.w & (m4 << 4)) * (g4 / 16.0f));
+    m1 = dm * ((float) (hd.z & (m6 << 8)) * g6 + (float) (hd.w & (m4 << 12)) * (g4 / 16.0f)) / 256.0f;
+#elif defined(SRC0_Q6_K)
+    const uint h16 = pc & 1u, pl = (pc >> 1) & 1u, hf = pc >> 2;
+    const uint base = (row_b + blk) * 210;
+    const uint aq = (base + 64 * hf + 32 * pl + 16 * h16) & ~3u, ah = (base + 128 + 32 * hf + 16 * h16) & ~3u;
+    w = src0.Load4(aq);
+    x = src0.Load4(ah);
+    q[4] = src0.Load(aq + 16);
+    h[4] = src0.Load(ah + 16);
+    h0 = 3u << (2 * pl);
+    h1 = 0x30u << (2 * pl);
+    f0 = f1 = pl != 0 ? 4.0f : 16.0f;
+    // signed scale bytes of the two groups, 4 bytes apart, moved to the top byte
+    const uint  bs = base + 192 + 8 * hf + 2 * pl + h16;
+    const int2  sc = asint((src0.Load2(bs & ~3u) << (24 - 8 * (bs & 3u))) & 0xFF000000u);
+    uint dbits;
+    LOAD_U16_UNALIGNED(src0, base + 208, dbits);
+    const float ds = f16tof32(dbits) / 16777216.0f;
+    s0 = ds * (float) sc.x;
+    s1 = ds * (float) sc.y;
+    m0 = 32.0f * s0;
+    m1 = 32.0f * s1;
+#elif defined(SRC0_Q8_0)
+    const uint base = (row_b + u) * 34, a0 = base & ~3u;
+    w = src0.Load4(a0);
+    x = src0.Load4(a0 + 16);
+    q[4] = x.x;
+    h[4] = src0.Load(a0 + 32);
+    s0 = s1 = f16tof32((base & 2u) != 0 ? (w.x >> 16) : w.x);
+    m0 = m1 = 128.0f * s0;
+#else   // Q4_0
+    const uint base = (row_b + u) * 18, a0 = base & ~3u;
+    w = src0.Load4(a0);
+    q[4] = src0.Load(a0 + 16);
+    h[4] = 0;
+    s0 = s1 = f16tof32((base & 2u) != 0 ? (w.x >> 16) : w.x);
+    m0 = m1 = 8.0f * s0;
+#endif
+    [unroll] for (i = 0; i < 4; i++) { q[i] = w[i]; h[i] = x[i]; }
+}
+void split_dot_v2(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint pc, uint y_base, inout float acc[SPLIT_NE]) {
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    const uint o0 = 64 * (pc / 2) + 16 * (pc % 2), o1 = o0 + 32;
+#elif defined(SRC0_Q6_K)
+    const uint o0 = 128 * (pc >> 2) + 32 * ((pc >> 1) & 1u) + 16 * (pc & 1u), o1 = o0 + 64;
+#else
+    const uint o0 = 32 * pc, o1 = o0 + 16;
+#endif
+    for (uint u = wv * 8 + pc; u < k / 32; u += 8 * SPLIT_S) {
+        const uint y0 = (y_base + (u / 8) * 256 + o0) * 4, y1 = (y_base + (u / 8) * 256 + o1) * 4;
+        uint   q[SPLIT_NW], h[SPLIT_NW], h0, h1, r, i;
+        float  f0, f1, s0, s1, m0, m1;
+        float4 ya[4], yc[4], za[SPLIT_NW], zc[SPLIT_NW];
+#if defined(SPLIT_NC)
+        float4 da[SPLIT_M][SPLIT_NW], dc[SPLIT_M][SPLIT_NW];
+        [unroll] for (r = 0; r < SPLIT_M; r++) {
+#if defined(FUSE_GLU)
+            if (r == 0) { split_parts(src0_0, row_base[0], u, pc, q, h, h0, h1, f0, f1, s0, s1, m0, m1); }
+            else        { split_parts(src0_1, row_base[1], u, pc, q, h, h0, h1, f0, f1, s0, s1, m0, m1); }
+#else
+            split_parts(src0, row_base[r], u, pc, q, h, h0, h1, f0, f1, s0, s1, m0, m1);
+#endif
+            const float4 p0 = SPLIT_P0 * s0, p1 = SPLIT_P0 * (s1 / 16.0f);
+            [unroll] for (i = 0; i < SPLIT_NW; i++) {
+#if defined(SRC0_Q8_0)
+                da[r][i] = (float4) ((q[i] ^ SPLIT_X8) & (SPLIT_B * 0xFFu)) * p0 - m0;
+                dc[r][i] = (float4) ((h[i] ^ SPLIT_X8) & (SPLIT_B * 0xFFu)) * p0 - m1;
+#elif defined(SRC0_Q5_K) || defined(SRC0_Q6_K)
+                da[r][i] = ((float4) (q[i] & (SPLIT_B * 0x0Fu)) + (float4) (h[i] & (SPLIT_B * h0)) * f0) * p0 - m0;
+                dc[r][i] = ((float4) (q[i] & (SPLIT_B * 0xF0u)) + (float4) (h[i] & (SPLIT_B * h1)) * f1) * p1 - m1;
+#else
+                da[r][i] = (float4) (q[i] & (SPLIT_B * 0x0Fu)) * p0 - m0;
+                dc[r][i] = (float4) (q[i] & (SPLIT_B * 0xF0u)) * p1 - m1;
+#endif
+            }
+        }
+        [unroll] for (uint c = 0; c < SPLIT_NC; c++) {
+            [unroll] for (i = 0; i < 4; i++) {
+                ya[i] = asfloat(src1.Load4(y0 + c * stride_11 * 4 + 16 * i));
+                yc[i] = asfloat(src1.Load4(y1 + c * stride_11 * 4 + 16 * i));
+            }
+#if !defined(FUSE_GLU)
+            split_place(row_base[0], u, ya, za);
+            split_place(row_base[0], u, yc, zc);
+#endif
+            [unroll] for (r = 0; r < SPLIT_M; r++) {
+#if defined(FUSE_GLU)
+                split_place(row_base[r], u, ya, za);   // the two matrices may start at different places within 16 bytes
+                split_place(row_base[r], u, yc, zc);
+#endif
+                [unroll] for (i = 0; i < SPLIT_NW; i++) { acc[c * SPLIT_M + r] += dot(da[r][i], za[i]) + dot(dc[r][i], zc[i]); }
+            }
+        }
+#else
+        float sy0 = 0.0f, sy1 = 0.0f;
+        [unroll] for (i = 0; i < 4; i++) {
+            ya[i] = asfloat(src1.Load4(y0 + 16 * i));
+            yc[i] = asfloat(src1.Load4(y1 + 16 * i));
+            sy0 += dot(ya[i], 1.0f);
+            sy1 += dot(yc[i], 1.0f);
+        }
+#if !defined(FUSE_GLU)
+        split_place(row_base[0], u, ya, za);
+        split_place(row_base[0], u, yc, zc);
+#endif
+        [unroll] for (r = 0; r < SPLIT_M; r++) {
+#if defined(FUSE_GLU)
+            split_place(row_base[r], u, ya, za);
+            split_place(row_base[r], u, yc, zc);
+            if (r == 0) { split_parts(src0_0, row_base[0], u, pc, q, h, h0, h1, f0, f1, s0, s1, m0, m1); }
+            else        { split_parts(src0_1, row_base[1], u, pc, q, h, h0, h1, f0, f1, s0, s1, m0, m1); }
+#else
+            split_parts(src0, row_base[r], u, pc, q, h, h0, h1, f0, f1, s0, s1, m0, m1);
+#endif
+            float4 t0 = 0.0f, t1 = 0.0f;
+            [unroll] for (i = 0; i < SPLIT_NW; i++) {
+#if defined(SRC0_Q8_0)
+                t0 += (float4) ((q[i] ^ SPLIT_X8) & (SPLIT_B * 0xFFu)) * za[i];
+                t1 += (float4) ((h[i] ^ SPLIT_X8) & (SPLIT_B * 0xFFu)) * zc[i];
+#else
+                t0 += (float4) (q[i] & (SPLIT_B * 0x0Fu)) * za[i];
+                t1 += (float4) (q[i] & (SPLIT_B * 0xF0u)) * zc[i];
+#endif
+            }
+#if defined(SRC0_Q8_0)
+            t1 *= 16.0f;   // whole bytes: takes back the 1 / 16 of the high nibbles below
+#endif
+#if defined(SRC0_Q5_K) || defined(SRC0_Q6_K)
+            float4 e0 = 0.0f, e1 = 0.0f;
+            [unroll] for (i = 0; i < SPLIT_NW; i++) {
+                e0 += (float4) (h[i] & (SPLIT_B * h0)) * za[i];
+                e1 += (float4) (h[i] & (SPLIT_B * h1)) * zc[i];
+            }
+            t0 += e0 * f0;
+            t1 += e1 * f1;
+#endif
+            acc[r] += s0 * dot(t0, SPLIT_P0) + (s1 / 16.0f) * dot(t1, SPLIT_P0) - m0 * sy0 - m1 * sy1;
+        }
+#endif
+    }
+}
+#undef split_dot
+#define split_dot split_dot_v2
+#endif
 #endif
 
 [numthreads(WG_SIZE, 1, 1)]
@@ -296,11 +648,15 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #if defined(SPLIT_S)
     const uint wv = tid / 128, pc = tid % 8;
     uint  row_base[SPLIT_M], r, o;
-    float acc[SPLIT_M];
+    float acc[SPLIT_NE];
+    [unroll] for (r = 0; r < SPLIT_NE; r++) { acc[r] = 0.0f; }
     [unroll] for (r = 0; r < SPLIT_M; r++) {
-        acc[r]      = 0.0f;
         row_base[r] = src0_base + (min(row + 16 * r, mrows - 1) - row) * s01;   // rows past the end repeat the last one and are not stored
     }
+#if defined(FUSE_GLU)
+    row_base[0] = offset_src0_0 + min(row, mrows - 1) * stride_01_0;
+    row_base[1] = offset_src0_1 + min(row, mrows - 1) * stride_01_1;
+#endif
     if (mat == 0) {
         split_dot(src0_0, row_base, wv, pc, src1_base[0], acc);
     }
@@ -315,31 +671,50 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
 #endif
     // sum of the 8 threads of a row, then of the SPLIT_S groups
-    [unroll] for (r = 0; r < SPLIT_M; r++) { split_part[r * WG_SIZE + tid] = acc[r]; }
+    [unroll] for (r = 0; r < SPLIT_NE; r++) { split_part[r * WG_SIZE + tid] = acc[r]; }
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (o = 4; o > 0; o /= 2) {
         if (pc < o) {
-            [unroll] for (r = 0; r < SPLIT_M; r++) { split_part[r * WG_SIZE + tid] += split_part[r * WG_SIZE + tid + o]; }
+            [unroll] for (r = 0; r < SPLIT_NE; r++) { split_part[r * WG_SIZE + tid] += split_part[r * WG_SIZE + tid + o]; }
         }
         GroupMemoryBarrierWithGroupSync();
     }
 #if SPLIT_S > 1
     [unroll] for (o = SPLIT_S / 2; o > 0; o /= 2) {
         if (pc == 0 && wv < o) {
-            [unroll] for (r = 0; r < SPLIT_M; r++) { split_part[r * WG_SIZE + tid] += split_part[r * WG_SIZE + tid + 128 * o]; }
+            [unroll] for (r = 0; r < SPLIT_NE; r++) { split_part[r * WG_SIZE + tid] += split_part[r * WG_SIZE + tid + 128 * o]; }
         }
         GroupMemoryBarrierWithGroupSync();
     }
 #endif
+#if defined(MMID)
+    // exp1575: one expert product, rows as in the plain split kernel below
+    if (tid < 128 && pc == 0 && in_range) {
+        [unroll] for (r = 0; r < SPLIT_M; r++) {
+            if (row + 16 * r < mrows) { STORE_F32(dst_0, o_dst + token * dst_s2 + id_slot * dst_s1 + row + 16 * r, skipped ? 0.0f : split_part[r * WG_SIZE + tid]); }
+        }
+    }
+#else
     if (tid < 128 && pc == 0) {
         const uint dst_base = o_dst + dst3_idx * (mrows * n * batches2) + dst2_idx * (mrows * n) + col0 * mrows;
-        [unroll] for (r = 0; r < SPLIT_M; r++) {
-            const uint rw = row + 16 * r;
+#if defined(FUSE_GLU)
+        [unroll] for (uint co = 0; co < SPLIT_NE / 2 && row < mrows; co++) {   // exp1624: one round per column
+            const float g = split_part[2 * co * WG_SIZE + tid], up = split_part[(2 * co + 1) * WG_SIZE + tid];
+#if FUSE_GLU == 2
+            const float val = 0.79788456080286535587989211986876f * g * (1.0f + 0.044715f * g * g);   // GEGLU, as in glu.hlsl
+            STORE_F32(dst_0, dst_base + co * mrows + row, 0.5f * g * (2.0f - 2.0f / (exp(2.0f * val) + 1.0f)) * up);
+#else
+            STORE_F32(dst_0, dst_base + co * mrows + row, g / (1.0f + exp(-g)) * up);
+#endif
+        }
+#else
+        [unroll] for (r = 0; r < SPLIT_NE; r++) {
+            const uint rw = row + 16 * (r % SPLIT_M), co = r / SPLIT_M;   // co = 0 with one column
             if (rw < mrows) {
                 float v = split_part[r * WG_SIZE + tid];
 #if defined(FUSE_ADD)
                 if (add_flag != 0) {
-                    const uint add_idx = o_add + rw + (col0 % add_ne1) * add_s1 + (dst2_idx % add_ne2) * add_s2 + (dst3_idx % add_ne3) * add_s3;
+                    const uint add_idx = o_add + rw + ((col0 + co) % add_ne1) * add_s1 + (dst2_idx % add_ne2) * add_s2 + (dst3_idx % add_ne3) * add_s3;
                     if (mat == 0) { v += LOAD_F32(add_0, add_idx); }
 #if N_MATS >= 2
                     else if (mat == 1) { v += LOAD_F32(add_1, add_idx); }
@@ -349,16 +724,55 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #endif
                 }
 #endif
-                if (mat == 0) { STORE_F32(dst_0, dst_base + rw, v); }
+                if (mat == 0) { STORE_F32(dst_0, dst_base + co * mrows + rw, v); }
 #if N_MATS >= 2
-                else if (mat == 1) { STORE_F32(dst_1, dst_base + rw, v); }
+                else if (mat == 1) { STORE_F32(dst_1, dst_base + co * mrows + rw, v); }
 #endif
 #if N_MATS >= 3
-                else { STORE_F32(dst_2, dst_base + rw, v); }
+                else { STORE_F32(dst_2, dst_base + co * mrows + rw, v); }
 #endif
             }
         }
+#endif   // FUSE_GLU
     }
+#if defined(FUSE_NORM)
+    AllMemoryBarrierWithGroupSync();   // the rows of this group are visible to every group before it is counted
+    if (tid == 0) {
+        uint before;
+        tickets.InterlockedAdd(m_1 * 4, 1, before);
+        split_last = before + 1 == row_groups ? 1u : 0u;
+        if (before + 1 == row_groups) { tickets.Store(m_1 * 4, 0); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const bool last = split_last != 0;
+    uint  i, c;
+#define NORM_COLS (SPLIT_NE / SPLIT_M)   // exp1624: every column has its own sum, in split_part[c * WG_SIZE ...]
+    [unroll] for (c = 0; c < NORM_COLS; c++) {
+        float sq = 0.0f;
+        if (last) {
+            for (i = tid; i < mrows; i += WG_SIZE) { const float v = LOAD_F32(dst_0, o_dst + c * mrows + i); sq += v * v; }
+        }
+        split_part[c * WG_SIZE + tid] = sq;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (last && tid < 16) {
+        [unroll] for (c = 0; c < NORM_COLS; c++) {
+            float sq = split_part[c * WG_SIZE + tid];
+            for (i = tid + 16; i < WG_SIZE; i += 16) { sq += split_part[c * WG_SIZE + i]; }
+            split_part[c * WG_SIZE + tid] = sq;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (last) {
+        [unroll] for (c = 0; c < NORM_COLS; c++) {
+            float sq = 0.0f;
+            for (i = 0; i < 16; i++) { sq += split_part[c * WG_SIZE + i]; }
+            const float scale = 1.0f / sqrt(sq / (float) mrows + asfloat(stride_01_1));
+            for (i = tid; i < mrows; i += WG_SIZE) { STORE_F32(norm_out, offset_dst_1 + c * mrows + i, LOAD_F32(dst_0, o_dst + c * mrows + i) * scale * LOAD_F32(norm_w, offset_src0_1 + i)); }
+        }
+    }
+#endif
+#endif   // MMID
 }
 #else   // SPLIT_S: the kernel above ends here
 #if MAX_COLS > 4
