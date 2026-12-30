@@ -707,8 +707,8 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
 #define GGML_D3D12_MTT_HOIST            1
 #define GGML_D3D12_MTT_MV_SPLIT_NC      0
 #define GGML_D3D12_MTT_MV_SPLIT_NOSH    0
-#define GGML_D3D12_MTT_MMID_FAST        0
-#define GGML_D3D12_MTT_IQ_NOSH          0
+#define GGML_D3D12_MTT_MMID_FAST        1
+#define GGML_D3D12_MTT_IQ_NOSH          1
 #define GGML_D3D12_MTT_BT_SHAPE         2
 #define GGML_D3D12_MTT_BT_KLOOP         2
 #define GGML_D3D12_MTT_BT_REUSE         1
@@ -728,6 +728,7 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
 #define GGML_D3D12_INTEL_FA_ONE         1
 #define GGML_D3D12_INTEL_BT_FP16        1
 #define GGML_D3D12_INTEL_TAIL_ALL       1
+#define GGML_D3D12_INTEL_MMID_FAST      1   // exp1676: Iris Xe granite-3.0-1b-a400m Q4_K_M tg64 20.7 -> 46.6 t/s
 
 static int ggml_d3d12_switch(const d3d12_device_ctx & dev, const char * env, int mtt, int intel = 0) {
     return env ? atoi(env) : dev.vendor_id == 0x1ED5 ? mtt : dev.vendor_id == 0x8086 ? intel : 0;
@@ -2556,7 +2557,7 @@ static void ggml_d3d12_mul_mat_id(d3d12_device_ctx & dev, ggml_tensor * as, ggml
     // exp1575: these products always ran the general column loop. GGML_D3D12_MMID_FAST=1 takes the one-column kernels,
     // 2 also the split kernel of the MTT S80 (see ggml_d3d12_mul_mat_vec)
     static const char * fast_env_var = getenv("GGML_D3D12_MMID_FAST");
-    const int fast_env = ggml_d3d12_switch(dev, fast_env_var, GGML_D3D12_MTT_MMID_FAST);
+    const int fast_env = ggml_d3d12_switch(dev, fast_env_var, GGML_D3D12_MTT_MMID_FAST, GGML_D3D12_INTEL_MMID_FAST);
     const bool     fast  = fast_env != 0 && as->type != GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
     const bool     split = fast && fast_env == 2 && dev.vendor_id == 0x1ED5 &&
                            (as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K);

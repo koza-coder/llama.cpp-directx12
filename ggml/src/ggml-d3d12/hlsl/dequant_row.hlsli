@@ -294,6 +294,28 @@ void dot_row(RWByteAddressBuffer src0, uint src0_base, uint lane, uint ncols, ui
         ACC(asfloat(w1 << 16), i + 2);
         ACC(asfloat(w1 & 0xFFFF0000u), i + 3);
     }
+#elif defined(SRC0_MXFP4) && defined(ONE_COL) && !defined(SRC1_F16)
+    // exp1681: single column: the 17-byte block (scale byte, 16 bytes of nibbles) as one 20-byte window and src1 in Load4s. The eight
+    // magnitudes 0 1 2 3 4 6 8 12 fit into 4 bits each, so one constant is the table; bit 3 of a nibble is the sign.
+    for (uint blk = lane; blk < k / 32; blk += TPR) {
+        const uint  base = (src0_base + blk) * 17;
+        const uint  a0   = base & ~3u;
+        const uint  o    = base & 3u;
+        const uint4 w03  = src0.Load4(a0);
+        const uint  W[5] = { w03.x, w03.y, w03.z, w03.w, src0.Load(a0 + 16) };
+        const float d    = e8m0_to_f32_half((W[0] >> (o * 8)) & 0xFFu);
+        const uint  ys   = (src1_base[0] + blk * 32) * 4;
+        float       sum  = 0.0f;
+        [unroll] for (uint j = 0; j < 4; j++) {
+            const uint   q   = o == 3u ? W[j + 1] : ((W[j] >> (o * 8 + 8)) | (W[j + 1] << (24 - o * 8)));
+            const uint4  lo  = (q >> uint4(0, 8, 16, 24)) & 0xFu;
+            const uint4  hi  = (q >> uint4(4, 12, 20, 28)) & 0xFu;
+            const float4 vl  = asfloat(asuint((float4) ((0xC8643210u >> ((lo & 7u) * 4)) & 0xFu)) | ((lo & 8u) << 28));
+            const float4 vh  = asfloat(asuint((float4) ((0xC8643210u >> ((hi & 7u) * 4)) & 0xFu)) | ((hi & 8u) << 28));
+            sum += dot(vl, asfloat(src1.Load4(ys + 16 * j))) + dot(vh, asfloat(src1.Load4(ys + 64 + 16 * j)));
+        }
+        acc[0] += sum * d;
+    }
 #elif defined(SRC0_MXFP4)
     // block: e8m0 scale byte, 16 bytes of nibbles indexing the e2m1 table
     for (uint blk = lane; blk < k / 32; blk += TPR) {
