@@ -705,7 +705,7 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
 #define GGML_D3D12_MTT_FUSE_CONV        1
 #define GGML_D3D12_MTT_FA_ONE           1
 #define GGML_D3D12_MTT_HOIST            1
-#define GGML_D3D12_MTT_MV_SPLIT_NC      0
+#define GGML_D3D12_MTT_MV_SPLIT_NC      3
 #define GGML_D3D12_MTT_MV_SPLIT_NOSH    0
 #define GGML_D3D12_MTT_MMID_FAST        1
 #define GGML_D3D12_MTT_IQ_NOSH          1
@@ -2284,9 +2284,13 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
     // GGML_D3D12_MV_PERCOL=N sets the column limit on any GPU (0 = off).
     static const int percol_env = [] { const char * e = getenv("GGML_D3D12_MV_PERCOL"); return e ? atoi(e) : -1; }();
     const uint32_t percol_max = percol_env >= 0 ? (uint32_t) percol_env : 15u;   // exp850: all GPUs (RX R9700 3.3-3.5x at 4-8 tokens, exp845)
-    // exp1572: the MTT S80 kernel (SPLIT_S, below) also for 2..8 columns; GGML_D3D12_MV_SPLIT_NC=1 same group shape as one column, 2 = one row per thread
+    // exp1572: the MTT S80 kernel (SPLIT_S, below) also for 2..8 columns; GGML_D3D12_MV_SPLIT_NC=1 same group shape as one column, 2 = one row per thread,
+    // 3 = 2 only for 2 and 3 columns (guessing 1 or 2 words ahead; with 4 columns the older kernels are faster, exp1683, exp1699)
     static const char * split_nc_env_var = getenv("GGML_D3D12_MV_SPLIT_NC");
-    const int split_nc_env = ggml_d3d12_switch(dev, split_nc_env_var, GGML_D3D12_MTT_MV_SPLIT_NC);
+    int split_nc_env = ggml_d3d12_switch(dev, split_nc_env_var, GGML_D3D12_MTT_MV_SPLIT_NC);
+    if (split_nc_env == 3) {
+        split_nc_env = mats[0].dst->ne[1] <= 3 ? 2 : 0;
+    }
     const bool     split_nc = split_nc_env != 0 && dev.vendor_id == 0x1ED5 && mats[0].dst->ne[1] > 1 && mats[0].dst->ne[1] <= 8 && src1->type == GGML_TYPE_F32 &&
                               ggml_d3d12_split_type(dev, src0->type);
     const bool     mc_type  = (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0) && dev.mv_multi && !split_nc;
@@ -2692,11 +2696,13 @@ static bool ggml_d3d12_split_type(d3d12_device_ctx & dev, ggml_type t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
            (t == GGML_TYPE_Q8_0 && ggml_d3d12_switch(dev, q8_var, GGML_D3D12_MTT_MV_SPLIT_Q8) != 0);
 }
-// exp1624: columns of t (a result of the split matrix-vector kernel) when one dispatch covers all of them: 1, or 2..8 with GGML_D3D12_MV_SPLIT_NC. 0 = no
+// exp1624: columns of t (a result of the split matrix-vector kernel) when one dispatch covers all of them: 1, or 2..8 with GGML_D3D12_MV_SPLIT_NC=1 or 2. 0 = no.
+// Not with 3: the joined gate/up product of several columns needs the wide group shape, which is slower (exp1663)
 static bool ggml_d3d12_split_cols(d3d12_device_ctx & dev, const ggml_tensor * t) {
     static const char * nc_var = getenv("GGML_D3D12_MV_SPLIT_NC");
     static const bool   other  = getenv("GGML_D3D12_MV_NC") || getenv("GGML_D3D12_MV_PERCOL");   // column kernels chosen by hand
-    return ggml_nrows(t) == 1 || (!other && dev.vendor_id == 0x1ED5 && t->ne[1] <= 8 && ggml_nrows(t) == t->ne[1] && ggml_d3d12_switch(dev, nc_var, GGML_D3D12_MTT_MV_SPLIT_NC) != 0);
+    const int           nc     = ggml_d3d12_switch(dev, nc_var, GGML_D3D12_MTT_MV_SPLIT_NC);
+    return ggml_nrows(t) == 1 || (!other && dev.vendor_id == 0x1ED5 && t->ne[1] <= 8 && ggml_nrows(t) == t->ne[1] && (nc == 1 || nc == 2));
 }
 
 static int ggml_d3d12_fusable_norm(d3d12_device_ctx & dev, const ggml_cgraph * cgraph, int j, const ggml_tensor * src1, const std::vector<d3d12_mat_slot> & mats, d3d12_norm_tail & tail) {
