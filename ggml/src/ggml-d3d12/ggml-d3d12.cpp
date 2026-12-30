@@ -6419,6 +6419,12 @@ static void ggml_backend_d3d12_buffer_free_buffer(ggml_backend_buffer_t buffer) 
         // other backends of this device may be computing or allocating on other threads: va_map and the fields below are
         // shared. The lock ends before delete ctx, which may drop the last reference to the device (and its mutex).
         std::lock_guard<std::recursive_mutex> lock(ctx->dev->mutex);
+        // small uploads into this buffer may still be queued: run them before the memory goes away, or the next list
+        // writes to a deleted resource (MTT S80: device removed)
+        if (ctx->dev->small_open) {
+            ggml_d3d12_small_flush(*ctx->dev);
+            ggml_d3d12_wait_value(*ctx->dev, ctx->dev->small_fence);
+        }
         if (ctx->dev->uav_table && ctx->va) {
             ctx->dev->va_map.erase(ctx->va);
         }
