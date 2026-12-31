@@ -462,9 +462,15 @@ static com_ptr<ID3D12Resource> ggml_d3d12_create_buffer(d3d12_device_ctx & dev,
 #define D3D12_SMALL_MAX   (256u << 10)    // exp408: largest set_tensor that is queued instead of waited for
 
 static void ggml_d3d12_wait_value(d3d12_device_ctx & dev, uint64_t v) {
-    if (dev.fence->GetCompletedValue() < v) {
+    // exp1736: do not trust the event alone, look at the fence again
+    int early = 0;
+    while (dev.fence->GetCompletedValue() < v) {
         ggml_d3d12_check(dev.fence->SetEventOnCompletion(v, dev.fence_event), "ID3D12Fence::SetEventOnCompletion");
         WaitForSingleObject(dev.fence_event, INFINITE);
+        early += dev.fence->GetCompletedValue() < v;
+    }
+    if (early) {
+        GGML_LOG_WARN("ggml_d3d12: EARLYSIGNAL the event came %d time(s) before fence value %llu\n", early, (unsigned long long) v);
     }
 }
 
@@ -618,10 +624,7 @@ static void ggml_d3d12_submit_and_wait(d3d12_device_ctx & dev) {
     }
     const double t0 = ggml_d3d12_time_us();
     dev.t_submit_us += t0 - ts;
-    if (dev.fence->GetCompletedValue() < v) {
-        ggml_d3d12_check(dev.fence->SetEventOnCompletion(v, dev.fence_event), "ID3D12Fence::SetEventOnCompletion");
-        WaitForSingleObject(dev.fence_event, INFINITE);
-    }
+    ggml_d3d12_wait_value(dev, v);
     dev.t_wait_us += ggml_d3d12_time_us() - t0;
     dev.n_submits++;
     dev.recording           = false;
@@ -680,10 +683,7 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
     std::swap(dev.cmd_list, dev.spare_list[k]);
     const uint64_t prev = dev.spare_fence[k];
     dev.spare_fence[k]  = v;
-    if (dev.fence->GetCompletedValue() < prev) {
-        ggml_d3d12_check(dev.fence->SetEventOnCompletion(prev, dev.fence_event), "ID3D12Fence::SetEventOnCompletion");
-        WaitForSingleObject(dev.fence_event, INFINITE);
-    }
+    ggml_d3d12_wait_value(dev, prev);
     dev.t_wait_us += ggml_d3d12_time_us() - t0;
     dev.n_submits++;
     dev.recording          = false;
@@ -707,6 +707,7 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
 #define GGML_D3D12_MTT_HOIST            1
 #define GGML_D3D12_MTT_MV_SPLIT_NC      3
 #define GGML_D3D12_MTT_MV_SPLIT_NOSH    0
+#define GGML_D3D12_MTT_MV_SPLIT_OR      1
 #define GGML_D3D12_MTT_MMID_FAST        1
 #define GGML_D3D12_MTT_IQ_NOSH          1
 #define GGML_D3D12_MTT_BT_SHAPE         2
@@ -738,6 +739,11 @@ static bool ggml_d3d12_wide_tile_type(ggml_type t) {
     return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ2_XXS;
 }
 static bool ggml_d3d12_split_type(d3d12_device_ctx & dev, ggml_type t);
+// exp1735: the split matrix-vector kernel joins the extra bits of Q5_K / Q6_K to the 4-bit part, four weights at a time, before the sums; GGML_D3D12_MV_SPLIT_OR=0 turns it off
+static bool ggml_d3d12_split_or(const d3d12_device_ctx & dev, ggml_type t) {
+    static const char * env = getenv("GGML_D3D12_MV_SPLIT_OR");
+    return (t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K) && ggml_d3d12_switch(dev, env, GGML_D3D12_MTT_MV_SPLIT_OR) != 0;
+}
 
 /* Shader compilation */
 
@@ -1922,6 +1928,15 @@ struct d3d12_tile_fuse {
     float         norm_eps = 0.0f;
     ggml_tensor * rope = nullptr;  // exp1597: the ROPE over the rows of the product
 };
+// exp1731: 16-bit sums are not allowed when the graph asks for F32 or BF16 accumulation (same rule as ggml-vulkan)
+static bool ggml_d3d12_acc_prec_allows_f16(const ggml_tensor * dst) {
+    if (dst->op == GGML_OP_ADD) {   // fused MUL_MAT + ADD: the request sits on the MUL_MAT
+        dst = dst->src[0]->op == GGML_OP_MUL_MAT ? dst->src[0] : dst->src[1];
+    }
+    const ggml_prec prec = ggml_prec_get_acc(dst);
+    return prec != GGML_PREC_F32 && prec != GGML_PREC_BF16;
+}
+
 static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1,
                                      ggml_tensor * dst, const d3d12_tile_fuse & fuse = {}) {
     ggml_tensor * bias = fuse.bias, * res = fuse.res, * out = fuse.out, * norm_w = fuse.norm_w;
@@ -2073,7 +2088,7 @@ static void ggml_d3d12_mul_mat_tiled(d3d12_device_ctx & dev, ggml_tensor * src0,
     // exp1598 test switch: the products of the fp32 big tile in real 16 bit (S80: 1.49x the fp32 rate, exp893)
     static const char * bt_fp16_var = getenv("GGML_D3D12_BT_FP16");
     const bool bt_fp16 = ggml_d3d12_switch(dev, bt_fp16_var, GGML_D3D12_MTT_BT_FP16, GGML_D3D12_INTEL_BT_FP16) != 0;
-    if (big && !use_dp4a && bt_fp16 && dev.caps.native_16bit && !(f32_big && f32_mode != 2)) {
+    if (big && !use_dp4a && bt_fp16 && ggml_d3d12_acc_prec_allows_f16(dst) && dev.caps.native_16bit && !(f32_big && f32_mode != 2)) {
         defines.push_back("BT_FP16");
         defines.push_back("USE_16BIT");
     }
@@ -2371,6 +2386,9 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
         const bool nosh = ggml_d3d12_switch(dev, nosh_var, GGML_D3D12_MTT_MV_SPLIT_NOSH) != 0;
         if (nosh) {
             defines.push_back("SPLIT_NOSH");
+        }
+        if (!ncols_fixed && ggml_d3d12_split_or(dev, src0->type)) {
+            defines.push_back("SPLIT_OR");
         }
         defines.push_back("SPLIT_M=" + std::to_string(split_m));
         defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
