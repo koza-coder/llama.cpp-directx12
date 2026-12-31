@@ -462,9 +462,15 @@ static com_ptr<ID3D12Resource> ggml_d3d12_create_buffer(d3d12_device_ctx & dev,
 #define D3D12_SMALL_MAX   (256u << 10)    // exp408: largest set_tensor that is queued instead of waited for
 
 static void ggml_d3d12_wait_value(d3d12_device_ctx & dev, uint64_t v) {
-    if (dev.fence->GetCompletedValue() < v) {
+    // exp1736: do not trust the event alone, look at the fence again
+    int early = 0;
+    while (dev.fence->GetCompletedValue() < v) {
         ggml_d3d12_check(dev.fence->SetEventOnCompletion(v, dev.fence_event), "ID3D12Fence::SetEventOnCompletion");
         WaitForSingleObject(dev.fence_event, INFINITE);
+        early += dev.fence->GetCompletedValue() < v;
+    }
+    if (early) {
+        GGML_LOG_WARN("ggml_d3d12: EARLYSIGNAL the event came %d time(s) before fence value %llu\n", early, (unsigned long long) v);
     }
 }
 
@@ -618,10 +624,7 @@ static void ggml_d3d12_submit_and_wait(d3d12_device_ctx & dev) {
     }
     const double t0 = ggml_d3d12_time_us();
     dev.t_submit_us += t0 - ts;
-    if (dev.fence->GetCompletedValue() < v) {
-        ggml_d3d12_check(dev.fence->SetEventOnCompletion(v, dev.fence_event), "ID3D12Fence::SetEventOnCompletion");
-        WaitForSingleObject(dev.fence_event, INFINITE);
-    }
+    ggml_d3d12_wait_value(dev, v);
     dev.t_wait_us += ggml_d3d12_time_us() - t0;
     dev.n_submits++;
     dev.recording           = false;
@@ -680,10 +683,7 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
     std::swap(dev.cmd_list, dev.spare_list[k]);
     const uint64_t prev = dev.spare_fence[k];
     dev.spare_fence[k]  = v;
-    if (dev.fence->GetCompletedValue() < prev) {
-        ggml_d3d12_check(dev.fence->SetEventOnCompletion(prev, dev.fence_event), "ID3D12Fence::SetEventOnCompletion");
-        WaitForSingleObject(dev.fence_event, INFINITE);
-    }
+    ggml_d3d12_wait_value(dev, prev);
     dev.t_wait_us += ggml_d3d12_time_us() - t0;
     dev.n_submits++;
     dev.recording          = false;
