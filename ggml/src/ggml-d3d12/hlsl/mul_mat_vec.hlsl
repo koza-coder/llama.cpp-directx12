@@ -181,8 +181,15 @@ float split_row(RWByteAddressBuffer src0, uint row_b, uint u, uint pc, float4 ya
             const float sc1 = ((float) (hy & (m6 << 8)) * f6 + (float) (hw & (m4 << 8))) / 256.0f;
             const float mn0 = (float) (hz & m6) * f6 + (float) (hw & (m4 << 4)) / 16.0f;
             const float mn1 = ((float) (hz & (m6 << 8)) * f6 + (float) (hw & (m4 << 12)) / 16.0f) / 256.0f;
+#if defined(SRC0_Q5_K) && defined(SPLIT_OR)
+            // exp1735: fifth bit joined to the 4-bit part, whole 5-bit weights into the sums
+            const uint4 hs = h >> (2 * pp);
+            const float q0 = dot(split_sum((q & 0x0F0F0F0Fu) | ((hs << 4) & 0x10101010u), 0x1Fu, ya), SPLIT_P0);
+            const float q1 = dot(split_sum(((q >> 4) & 0x0F0F0F0Fu) | ((hs << 3) & 0x10101010u), 0x1Fu, yc), SPLIT_P0);
+#else
             float q0 = dot(split_sum(q, 0x0Fu, ya), SPLIT_P0), q1 = dot(split_sum(q, 0xF0u, yc), SPLIT_P0) / 16.0f;
-#if defined(SRC0_Q5_K)
+#endif
+#if defined(SRC0_Q5_K) && !defined(SPLIT_OR)
             // fifth bit: bit 2 * pp (2 * pp + 1) of the qh bytes, worth 16
             q0 += dot(split_sum(h, 1u << (2 * pp), ya), SPLIT_P0) * (16.0f / (float) (1u << (2 * pp)));
             q1 += dot(split_sum(h, 2u << (2 * pp), yc), SPLIT_P0) * (8.0f / (float) (1u << (2 * pp)));
@@ -205,9 +212,15 @@ float split_row(RWByteAddressBuffer src0, uint row_b, uint u, uint pc, float4 ya
             uint dbits;
             LOAD_U16_UNALIGNED(src0, base + 208, dbits);
             // 4 bits from ql, 2 more (worth 16 and 32) from qh, minus 32
+#if defined(SPLIT_OR)
+            const uint4 hs = h >> (2 * pl);   // exp1735, as for Q5_K
+            const float q0 = dot(split_sum((q & 0x0F0F0F0Fu) | ((hs << 4) & 0x30303030u), 0x3Fu, ya), SPLIT_P0) - 32.0f * sy0;
+            const float q1 = dot(split_sum(((q >> 4) & 0x0F0F0F0Fu) | (hs & 0x30303030u), 0x3Fu, yc), SPLIT_P0) - 32.0f * sy1;
+#else
             const float fh = 16.0f / (float) (1u << (2 * pl));
             const float q0 = dot(split_sum(q, 0x0Fu, ya), SPLIT_P0) + dot(split_sum(h, 3u << (2 * pl), ya), SPLIT_P0) * fh - 32.0f * sy0;
             const float q1 = (dot(split_sum(q, 0xF0u, yc), SPLIT_P0) + dot(split_sum(h, 0x30u << (2 * pl), yc), SPLIT_P0) * fh) / 16.0f - 32.0f * sy1;
+#endif
             const uint  is = 2 * pl + h16;
             return f16tof32(dbits) * ((float) sbyte_of(s0, is) * q0 + (float) sbyte_of(s1, is) * q1);
 #elif defined(SRC0_Q8_0)
