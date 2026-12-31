@@ -707,6 +707,7 @@ static void ggml_d3d12_submit_async(d3d12_device_ctx & dev) {
 #define GGML_D3D12_MTT_HOIST            1
 #define GGML_D3D12_MTT_MV_SPLIT_NC      3
 #define GGML_D3D12_MTT_MV_SPLIT_NOSH    0
+#define GGML_D3D12_MTT_MV_SPLIT_OR      1
 #define GGML_D3D12_MTT_MMID_FAST        1
 #define GGML_D3D12_MTT_IQ_NOSH          1
 #define GGML_D3D12_MTT_BT_SHAPE         2
@@ -738,6 +739,11 @@ static bool ggml_d3d12_wide_tile_type(ggml_type t) {
     return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ2_XXS;
 }
 static bool ggml_d3d12_split_type(d3d12_device_ctx & dev, ggml_type t);
+// exp1735: the split matrix-vector kernel joins the extra bits of Q5_K / Q6_K to the 4-bit part, four weights at a time, before the sums; GGML_D3D12_MV_SPLIT_OR=0 turns it off
+static bool ggml_d3d12_split_or(const d3d12_device_ctx & dev, ggml_type t) {
+    static const char * env = getenv("GGML_D3D12_MV_SPLIT_OR");
+    return (t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K) && ggml_d3d12_switch(dev, env, GGML_D3D12_MTT_MV_SPLIT_OR) != 0;
+}
 
 /* Shader compilation */
 
@@ -2380,6 +2386,9 @@ static void ggml_d3d12_mul_mat_group(d3d12_device_ctx & dev, ggml_tensor * src1,
         const bool nosh = ggml_d3d12_switch(dev, nosh_var, GGML_D3D12_MTT_MV_SPLIT_NOSH) != 0;
         if (nosh) {
             defines.push_back("SPLIT_NOSH");
+        }
+        if (!ncols_fixed && ggml_d3d12_split_or(dev, src0->type)) {
+            defines.push_back("SPLIT_OR");
         }
         defines.push_back("SPLIT_M=" + std::to_string(split_m));
         defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
